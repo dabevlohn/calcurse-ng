@@ -615,7 +615,7 @@ fn render_bottom(frame: &mut Frame, app: &App, area: Rect) {
                 )
             } else {
                 tail_fit(
-                    "q Выход Tab Календарь a Добавить e Изменить d Удалить ↑↓ Выбор Enter Просмотр",
+                    "q Выход Tab Календарь a Добавить e Изм. d Удал. n Заметка ↑↓ Выбор v Просмотр",
                     width,
                 )
             }

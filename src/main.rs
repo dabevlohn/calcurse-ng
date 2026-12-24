@@ -15,10 +15,11 @@ use ratatui::Terminal;
 
 use rcal::app::App;
 use rcal::db::Db;
-use rcal::ui;
+use rcal::{notes, ui};
 
 struct TerminalSession {
     terminal: Terminal<CrosstermBackend<Stdout>>,
+    active: bool,
 }
 
 impl TerminalSession {
@@ -39,13 +40,50 @@ impl TerminalSession {
                     restore_terminal();
                     return Err(err.into());
                 }
-                Ok(Self { terminal })
+                Ok(Self {
+                    terminal,
+                    active: true,
+                })
             }
             Err(err) => {
                 restore_terminal();
                 Err(err.into())
             }
         }
+    }
+
+    fn suspend(&mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        execute!(
+            self.terminal.backend_mut(),
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            cursor::Show
+        )?;
+        disable_raw_mode()?;
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        if self.active {
+            return Ok(());
+        }
+        enable_raw_mode()?;
+        if let Err(err) = execute!(
+            self.terminal.backend_mut(),
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            cursor::Hide
+        ) {
+            let _ = disable_raw_mode();
+            return Err(err.into());
+        }
+        self.active = true;
+        self.terminal.clear()?;
+        Ok(())
     }
 }
 
@@ -80,6 +118,18 @@ fn run() -> Result<()> {
     app.set_screen(size.width, size.height);
 
     loop {
+        if let Some(pending) = app.take_note_edit() {
+            let editor_result = match session.suspend() {
+                Ok(()) => notes::run_editor(&pending.edit_path),
+                Err(err) => Err(format!("не удалось приостановить интерфейс: {err}")),
+            };
+            let result = match session.resume() {
+                Ok(()) => editor_result,
+                Err(err) => Err(format!("не удалось вернуть терминал: {err}")),
+            };
+            app.finish_note_edit(pending, result);
+            continue;
+        }
         session.terminal.draw(|frame| ui::render(frame, &app))?;
         if app.quit {
             break;

@@ -3,6 +3,7 @@ pub mod apts;
 pub mod db;
 pub mod input;
 pub mod model;
+pub mod notes;
 pub mod recurrence;
 pub mod ui;
 

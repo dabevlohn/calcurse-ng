@@ -9,6 +9,7 @@ use crate::input::{
     days_shift, parse_end, parse_start, parse_start_edit, shift_month, shift_year,
 };
 use crate::model::{duration_between, Event};
+use crate::notes::{self, PendingNote};
 use crate::ui::{self, RowKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +98,7 @@ pub struct App {
     pub screen: Rect,
     pub message: Option<String>,
     pub quit: bool,
+    pending_note: Option<PendingNote>,
 }
 
 impl App {
@@ -116,6 +118,7 @@ impl App {
             screen: Rect::new(0, 0, 80, 24),
             message: None,
             quit: false,
+            pending_note: None,
         };
         app.sync_selection(false);
         app.ensure_visible();
@@ -259,6 +262,12 @@ impl App {
             KeyCode::Char('v') | KeyCode::Char('V') | KeyCode::Enter if !ctrl => {
                 if self.focus == Focus::Events {
                     self.view_selected();
+                }
+                return;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') if !ctrl => {
+                if self.focus == Focus::Events {
+                    self.begin_note_edit();
                 }
                 return;
             }
@@ -477,6 +486,59 @@ impl App {
             )
         };
         self.message = Some(text);
+    }
+
+    fn begin_note_edit(&mut self) {
+        let Some(key) = self.selected_occ else {
+            return;
+        };
+        let Some(event) = self.db.event(key.event_index) else {
+            return;
+        };
+        let token = notes::event_note_token(event, key.event_index);
+        let notes_dir = notes::notes_dir(self.db.path());
+        match notes::prepare_note_edit(
+            &notes_dir,
+            event.description.as_deref(),
+            &token,
+            key.event_index,
+        ) {
+            Ok(pending) => self.pending_note = Some(pending),
+            Err(err) => self.message = Some(format!("не удалось открыть заметку: {err}")),
+        }
+    }
+
+    pub fn take_note_edit(&mut self) -> Option<PendingNote> {
+        self.pending_note.take()
+    }
+
+    pub fn finish_note_edit(&mut self, pending: PendingNote, editor_result: Result<(), String>) {
+        if let Err(err) = editor_result {
+            self.message = Some(err);
+            return;
+        }
+        let contents = match std::fs::read(&pending.edit_path) {
+            Ok(contents) => contents,
+            Err(err) => {
+                self.message = Some(format!("не удалось прочитать заметку: {err}"));
+                return;
+            }
+        };
+        if let Err(err) = notes::save_note(&pending.notes_dir, &pending.token, &contents) {
+            self.message = Some(format!("не удалось сохранить заметку: {err}"));
+            return;
+        }
+        let Some(mut event) = self.db.event(pending.event_index).cloned() else {
+            return;
+        };
+        event.description = Some(pending.token.clone());
+        match self.db.update(pending.event_index, event) {
+            Ok(()) => {
+                self.message = None;
+                self.refresh_after_mutation(None);
+            }
+            Err(err) => self.message = Some(err.to_string()),
+        }
     }
 
     fn start_prompt(&mut self, kind: PromptKind, message: &str, initial: String) {
@@ -1448,6 +1510,65 @@ mod tests {
         assert_eq!(app.selected_occ.unwrap().display_date, date(2026, 12, 31));
         ctrl(&mut app, 'g');
         assert_eq!(app.selected_day, date(2026, 12, 24));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn edit_note_saves_file_named_by_event_id_and_updates_apts() {
+        let (mut app, path) = test_app("note-edit");
+        app.db
+            .add_all_day(date(2026, 12, 24), "Событие")
+            .unwrap();
+        app.set_selected_day(date(2026, 12, 24));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Events);
+
+        ch(&mut app, 'n');
+        let pending = app.take_note_edit().expect("note edit request");
+        assert_eq!(pending.token, "1");
+        let notes_dir = path.parent().unwrap().join("notes");
+        assert_eq!(pending.target_path(), notes_dir.join("1"));
+        std::fs::write(&pending.edit_path, "текст заметки").unwrap();
+        let edit_path = pending.edit_path.clone();
+        app.finish_note_edit(pending, Ok(()));
+
+        assert!(!edit_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(notes_dir.join("1")).unwrap(),
+            "текст заметки"
+        );
+        assert_eq!(app.db.events()[0].description.as_deref(), Some("1"));
+        let apts = std::fs::read_to_string(&path).unwrap();
+        assert!(apts.contains(">1 Событие"), "{apts}");
+
+        ch(&mut app, 'n');
+        let pending = app.take_note_edit().expect("note edit request");
+        assert_eq!(
+            std::fs::read_to_string(&pending.edit_path).unwrap(),
+            "текст заметки"
+        );
+        let edit_path = pending.edit_path.clone();
+        app.finish_note_edit(pending, Err("редактор завершился с ошибкой".into()));
+        assert!(!edit_path.exists());
+        assert_eq!(app.db.events()[0].description.as_deref(), Some("1"));
+        assert_eq!(
+            std::fs::read_to_string(notes_dir.join("1")).unwrap(),
+            "текст заметки"
+        );
+        assert!(app.message.as_deref().unwrap().contains("ошибкой"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn note_edit_requires_events_panel_focus() {
+        let (mut app, path) = test_app("note-focus");
+        app.db
+            .add_all_day(date(2026, 12, 24), "Событие")
+            .unwrap();
+        app.set_selected_day(date(2026, 12, 24));
+        ch(&mut app, 'n');
+        assert!(app.take_note_edit().is_none());
+        assert!(app.db.events()[0].description.is_none());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

@@ -294,18 +294,18 @@ impl App {
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('H')
                 if !ctrl && on_calendar =>
             {
-                Some(days_shift(date, -1))
+                Some(days_shift(date, -7))
             }
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('L')
                 if !ctrl && on_calendar =>
             {
-                Some(days_shift(date, 1))
+                Some(days_shift(date, 7))
             }
             KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') if !ctrl && on_calendar => {
-                Some(days_shift(date, -7))
+                Some(days_shift(date, -1))
             }
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') if !ctrl && on_calendar => {
-                Some(days_shift(date, 7))
+                Some(days_shift(date, 1))
             }
             KeyCode::Char('0') if !ctrl && on_calendar => {
                 use chrono::Datelike;
@@ -1097,10 +1097,29 @@ mod tests {
         app.set_selected_day(date(2026, 12, 24));
         assert_eq!(app.selected_occ.unwrap().event_index, 0);
 
+        // In the horizontal calendar, Left/Right move between weeks and
+        // Up/Down move between weekdays.
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.selected_day, date(2026, 12, 17));
         press(&mut app, KeyCode::Right);
+        assert_eq!(app.selected_day, date(2026, 12, 24));
+        ch(&mut app, 'h');
+        assert_eq!(app.selected_day, date(2026, 12, 17));
+        ch(&mut app, 'l');
+        assert_eq!(app.selected_day, date(2026, 12, 24));
+
+        press(&mut app, KeyCode::Down);
         assert_eq!(app.selected_day, date(2026, 12, 25));
         assert_eq!(app.selected_occ.unwrap().event_index, 1);
         assert_eq!(app.focus, Focus::Calendar);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.selected_day, date(2026, 12, 24));
+        ch(&mut app, 'j');
+        assert_eq!(app.selected_day, date(2026, 12, 25));
+        ch(&mut app, 'k');
+        assert_eq!(app.selected_day, date(2026, 12, 24));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.selected_day, date(2026, 12, 25));
 
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.focus, Focus::Events);

@@ -4,7 +4,7 @@ use chrono::{Datelike, Duration, NaiveDate, Timelike};
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::{App, Focus, Mode, OccKey};
@@ -251,25 +251,32 @@ fn hhmm(dt: chrono::NaiveDateTime) -> String {
     format!("{:02}:{:02}", dt.hour(), dt.minute())
 }
 
+fn note_mark(event: &crate::model::Event) -> &'static str {
+    if event.description.is_some() {
+        "# "
+    } else {
+        ""
+    }
+}
+
 fn item_text(event: &crate::model::Event, occurrence: &Occurrence) -> String {
+    let summary = format!("{}{}", note_mark(event), event.summary);
     if event.is_all_day() {
-        format!("• {}", event.summary)
+        format!("• {summary}")
     } else if occurrence.end <= occurrence.start {
-        format!("{} {}", hhmm(occurrence.start), event.summary)
+        format!("{} {summary}", hhmm(occurrence.start))
     } else if occurrence.end.date() != occurrence.start.date() {
         format!(
-            "{}–{} {} {}",
+            "{}–{} {} {summary}",
             hhmm(occurrence.start),
             format_date_short(occurrence.end.date()),
             hhmm(occurrence.end),
-            event.summary
         )
     } else {
         format!(
-            "{}–{} {}",
+            "{}–{} {summary}",
             hhmm(occurrence.start),
             hhmm(occurrence.end),
-            event.summary
         )
     }
 }
@@ -640,10 +647,41 @@ fn render_bottom(frame: &mut Frame, app: &App, area: Rect) {
             let full = format!("{} [{}]", choice.message, keys.join("/"));
             tail_fit(&full, width)
         }
+        Mode::View(_) => tail_fit("Esc/q Закрыть", width),
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(line, base))),
         area,
+    );
+}
+
+fn render_view(frame: &mut Frame, view: &crate::app::ViewState, area: Rect) {
+    let base = base_style();
+    let width = (area.width.saturating_mul(3) / 4)
+        .max(40)
+        .min(area.width.saturating_sub(2));
+    let height = (area.height.saturating_mul(3) / 5)
+        .max(8)
+        .min(area.height.saturating_sub(2));
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let title = fit_left(&view.title, popup.width.saturating_sub(4) as usize);
+    let block = Block::bordered()
+        .border_type(BorderType::Plain)
+        .border_style(base)
+        .style(base)
+        .title(Span::styled(title, base.add_modifier(Modifier::BOLD)));
+    frame.render_widget(
+        Paragraph::new(view.note.clone())
+            .style(base)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        popup,
     );
 }
 
@@ -671,6 +709,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_calendar(frame, app, layout);
     render_events(frame, app, layout);
     render_bottom(frame, app, layout.hint);
+    if let Mode::View(view) = &app.mode {
+        render_view(frame, view, area);
+    }
 }
 
 #[cfg(test)]
@@ -832,6 +873,37 @@ mod tests {
         let text = buffer_text(&buffer);
         assert!(text.contains("Терминал слишком мал"));
         assert!(!text.contains("Декабрь"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn noted_event_has_hash_and_enter_renders_thin_popup_with_note() {
+        let (mut app, path) = test_app("popup");
+        let mut event = crate::model::Event::all_day(date(2026, 12, 24), 1, "Заголовок");
+        event.description = Some("1".into());
+        app.db.add(event).unwrap();
+        let notes = path.parent().unwrap().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("1"), "Текст заметки\nВторая строка").unwrap();
+        app.set_screen(80, 24);
+        app.set_selected_day(date(2026, 12, 24));
+        app.focus = Focus::Events;
+
+        let before = buffer_text(&render_to_buffer(&app, 80, 24));
+        assert!(before.contains("# Заголовок"), "{before}");
+
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let text = buffer_text(&render_to_buffer(&app, 80, 24));
+        assert!(text.contains('┌'), "{text}");
+        assert!(text.contains('┐'), "{text}");
+        assert!(text.contains('└'), "{text}");
+        assert!(text.contains('┘'), "{text}");
+        assert!(text.contains("Заголовок"), "{text}");
+        assert!(text.contains("Текст заметки"), "{text}");
+        assert!(text.contains("Вторая строка"), "{text}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

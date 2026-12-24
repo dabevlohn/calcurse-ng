@@ -4,7 +4,7 @@ use crossterm::event::{
 };
 use ratatui::layout::Rect;
 
-use crate::db::{Db, Occurrence};
+use crate::db::Db;
 use crate::input::{
     days_shift, parse_end, parse_start, parse_start_edit, shift_month, shift_year,
 };
@@ -69,10 +69,17 @@ pub struct ChoiceState {
 }
 
 #[derive(Debug, Clone)]
+pub struct ViewState {
+    pub title: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone)]
 pub enum Mode {
     Normal,
     Prompt(PromptState),
     Choice(ChoiceState),
+    View(ViewState),
 }
 
 impl Mode {
@@ -226,6 +233,7 @@ impl App {
             Mode::Normal => self.handle_normal_key(key),
             Mode::Prompt(_) => self.handle_prompt_key(key),
             Mode::Choice(_) => self.handle_choice_key(key),
+            Mode::View(_) => self.handle_view_key(key),
         }
     }
 
@@ -461,31 +469,32 @@ impl App {
         let Some(event) = self.db.event(key.event_index) else {
             return;
         };
-        let day = key.display_date;
-        let text = if event.is_all_day() {
-            format!(
-                "{} {} (весь день){}",
-                crate::ui::format_date_public(day),
-                event.summary,
-                if event.recurrence.is_some() { " [повтор]" } else { "" }
-            )
-        } else {
-            let occurrence = Occurrence {
-                event_index: key.event_index,
-                occurrence_date: key.occurrence_date,
-                start: event.occurrence_start(key.occurrence_date),
-                end: event.occurrence_end(key.occurrence_date),
-            };
-            format!(
-                "{} {}–{} {}{}",
-                crate::ui::format_date_public(occurrence.start.date()),
-                hhmm(occurrence.start),
-                hhmm(occurrence.end),
-                event.summary,
-                if event.recurrence.is_some() { " [повтор]" } else { "" }
-            )
-        };
-        self.message = Some(text);
+        let note = event
+            .description
+            .as_deref()
+            .filter(|token| notes::safe_token(token))
+            .and_then(|token| {
+                let path = notes::notes_dir(self.db.path()).join(token);
+                std::fs::read(path).ok()
+            })
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        self.mode = Mode::View(ViewState {
+            title: event.summary.clone(),
+            note,
+        });
+    }
+
+    fn handle_view_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                self.mode = Mode::Normal;
+            }
+            _ => {}
+        }
     }
 
     fn begin_note_edit(&mut self) {
@@ -1088,11 +1097,6 @@ fn format_edit_dt(dt: NaiveDateTime) -> String {
     )
 }
 
-fn hhmm(dt: NaiveDateTime) -> String {
-    use chrono::Timelike;
-    format!("{:02}:{:02}", dt.hour(), dt.minute())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1569,6 +1573,37 @@ mod tests {
         ch(&mut app, 'n');
         assert!(app.take_note_edit().is_none());
         assert!(app.db.events()[0].description.is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn view_opens_popup_with_event_note_and_closes() {
+        let (mut app, path) = test_app("view-note");
+        let mut event = Event::all_day(date(2026, 12, 24), 1, "Заголовок");
+        event.description = Some("1".into());
+        app.db.add(event).unwrap();
+        let notes = path.parent().unwrap().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("1"), "Текст заметки").unwrap();
+        app.set_selected_day(date(2026, 12, 24));
+        press(&mut app, KeyCode::Tab);
+
+        press(&mut app, KeyCode::Enter);
+        match &app.mode {
+            Mode::View(view) => {
+                assert_eq!(view.title, "Заголовок");
+                assert_eq!(view.note, "Текст заметки");
+            }
+            _ => panic!("view popup expected"),
+        }
+        ch(&mut app, 'q');
+        assert!(!app.quit);
+        assert!(app.mode.is_normal());
+
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::View(_)));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.mode.is_normal());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

@@ -1,0 +1,1434 @@
+use chrono::{Local, NaiveDate, NaiveDateTime};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+
+use crate::db::{Db, Occurrence};
+use crate::input::{
+    days_shift, parse_end, parse_start, parse_start_edit, shift_month, shift_year,
+};
+use crate::model::{duration_between, Event};
+use crate::ui::{self, RowKind};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Calendar,
+    Events,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OccKey {
+    pub event_index: usize,
+    pub occurrence_date: NaiveDate,
+    pub display_date: NaiveDate,
+}
+
+#[derive(Debug, Clone)]
+pub enum PromptKind {
+    AddStart,
+    AddEnd { start: NaiveDateTime },
+    AddSummary {
+        start: NaiveDateTime,
+        end: NaiveDateTime,
+        all_day: bool,
+    },
+    EditSummary { index: usize },
+    EditStart { index: usize },
+    EditEnd { index: usize },
+    Move { index: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct PromptState {
+    pub message: String,
+    pub input: String,
+    pub cursor: usize,
+    pub error: Option<String>,
+    pub kind: PromptKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum ChoiceAction {
+    EditStart(usize),
+    EditEnd(usize),
+    EditSummary(usize),
+    EditMove(usize),
+    DeleteOccurrence {
+        index: usize,
+        occurrence_date: NaiveDate,
+    },
+    DeleteAll(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct ChoiceState {
+    pub message: String,
+    pub options: Vec<(char, ChoiceAction)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Mode {
+    Normal,
+    Prompt(PromptState),
+    Choice(ChoiceState),
+}
+
+impl Mode {
+    pub fn is_normal(&self) -> bool {
+        matches!(self, Mode::Normal)
+    }
+    pub fn is_prompt(&self) -> bool {
+        matches!(self, Mode::Prompt(_))
+    }
+    pub fn is_choice(&self) -> bool {
+        matches!(self, Mode::Choice(_))
+    }
+}
+
+pub struct App {
+    pub db: Db,
+    pub today: NaiveDate,
+    pub selected_day: NaiveDate,
+    pub focus: Focus,
+    pub selected_occ: Option<OccKey>,
+    pub scroll: usize,
+    pub mode: Mode,
+    pub screen: Rect,
+    pub message: Option<String>,
+    pub quit: bool,
+}
+
+impl App {
+    pub fn new(db: Db) -> Self {
+        Self::new_on(db, Local::now().date_naive())
+    }
+
+    pub fn new_on(db: Db, today: NaiveDate) -> Self {
+        let mut app = Self {
+            db,
+            today,
+            selected_day: today,
+            focus: Focus::Calendar,
+            selected_occ: None,
+            scroll: 0,
+            mode: Mode::Normal,
+            screen: Rect::new(0, 0, 80, 24),
+            message: None,
+            quit: false,
+        };
+        app.sync_selection(false);
+        app.ensure_visible();
+        app
+    }
+
+    pub fn set_screen(&mut self, width: u16, height: u16) {
+        self.screen = Rect::new(0, 0, width, height);
+        self.ensure_visible();
+    }
+
+    fn list_rows(&self) -> (Vec<ui::DisplayRow>, usize) {
+        let lay = ui::layout(self.screen);
+        let rows = ui::build_rows(
+            &self.db,
+            self.selected_day,
+            self.selected_occ,
+            lay.list.width,
+        );
+        (rows, lay.list.height as usize)
+    }
+
+    fn sync_selection(&mut self, keep_existing: bool) {
+        let (rows, _) = self.list_rows();
+        let entries: Vec<OccKey> = rows
+            .iter()
+            .filter(|r| r.day == self.selected_day && r.kind == RowKind::Item)
+            .filter_map(|r| r.occurrence)
+            .collect();
+        if keep_existing {
+            if let Some(current) = self.selected_occ {
+                if entries.contains(&current) {
+                    return;
+                }
+            }
+        }
+        self.selected_occ = entries.first().copied();
+    }
+
+    fn ensure_visible(&mut self) {
+        let (rows, height) = self.list_rows();
+        if height == 0 {
+            self.scroll = 0;
+            return;
+        }
+        let group_rows: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.day == self.selected_day && r.kind != RowKind::Blank)
+            .map(|(idx, _)| idx)
+            .collect();
+        if group_rows.is_empty() {
+            self.scroll = 0;
+            return;
+        }
+        let group_start = *group_rows.first().unwrap();
+        let group_end = *group_rows.last().unwrap();
+        let group_len = group_end - group_start + 1;
+        if group_len <= height {
+            if group_start < self.scroll {
+                self.scroll = group_start;
+            } else if group_end >= self.scroll + height {
+                self.scroll = group_end + 1 - height;
+            }
+        } else if let Some(selected) = self.selected_occ {
+            if let Some(row_idx) = rows.iter().position(|r| r.occurrence == Some(selected)) {
+                if row_idx < self.scroll {
+                    self.scroll = row_idx;
+                } else if row_idx >= self.scroll + height {
+                    self.scroll = row_idx + 1 - height;
+                }
+            } else if group_start < self.scroll {
+                self.scroll = group_start;
+            }
+        } else if group_start < self.scroll {
+            self.scroll = group_start;
+        }
+        let max_scroll = rows.len().saturating_sub(height);
+        self.scroll = self.scroll.min(max_scroll);
+    }
+
+    pub fn set_selected_day(&mut self, date: NaiveDate) {
+        self.selected_day = date;
+        self.selected_occ = None;
+        self.sync_selection(false);
+        self.ensure_visible();
+    }
+
+    fn refresh_after_mutation(&mut self, preferred: Option<OccKey>) {
+        if preferred.is_some() {
+            self.selected_occ = preferred;
+        }
+        self.sync_selection(true);
+        self.ensure_visible();
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        if self.mode.is_normal() {
+            self.message = None;
+        }
+        match &self.mode {
+            Mode::Normal => self.handle_normal_key(key),
+            Mode::Prompt(_) => self.handle_prompt_key(key),
+            Mode::Choice(_) => self.handle_choice_key(key),
+        }
+    }
+
+    fn handle_normal_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Char('Q') if !ctrl => {
+                self.quit = true;
+                return;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = match self.focus {
+                    Focus::Calendar => Focus::Events,
+                    Focus::Events => Focus::Calendar,
+                };
+                return;
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') if !ctrl => {
+                self.begin_add();
+                return;
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') if !ctrl => {
+                if self.focus == Focus::Events {
+                    self.begin_edit();
+                }
+                return;
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') if !ctrl => {
+                if self.focus == Focus::Events {
+                    self.begin_delete();
+                }
+                return;
+            }
+            KeyCode::Char('v') | KeyCode::Char('V') | KeyCode::Enter if !ctrl => {
+                if self.focus == Focus::Events {
+                    self.view_selected();
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if let Some(new_date) = self.date_nav_target(key) {
+            self.set_selected_day(new_date);
+            return;
+        }
+        if self.focus == Focus::Events {
+            self.handle_events_key(key);
+        }
+    }
+
+    fn date_nav_target(&self, key: KeyEvent) -> Option<NaiveDate> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let date = self.selected_day;
+        let on_calendar = self.focus == Focus::Calendar;
+        match key.code {
+            KeyCode::Char('g') | KeyCode::Char('G') if ctrl => Some(self.today),
+            KeyCode::Char('t') if !ctrl => Some(days_shift(date, 1)),
+            KeyCode::Char('T') if !ctrl => Some(days_shift(date, -1)),
+            KeyCode::Char('h') | KeyCode::Char('H') if ctrl => Some(days_shift(date, -1)),
+            KeyCode::Char('l') | KeyCode::Char('L') if ctrl => Some(days_shift(date, 1)),
+            KeyCode::Char('w') if !ctrl => Some(days_shift(date, 7)),
+            KeyCode::Char('W') if !ctrl => Some(days_shift(date, -7)),
+            KeyCode::Char('k') | KeyCode::Char('K') if ctrl => Some(days_shift(date, -7)),
+            KeyCode::Char('m') if !ctrl => Some(shift_month(date, 1)),
+            KeyCode::Char('M') if !ctrl => Some(shift_month(date, -1)),
+            KeyCode::Char('y') if !ctrl => Some(shift_year(date, 1)),
+            KeyCode::Char('Y') if !ctrl => Some(shift_year(date, -1)),
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('H')
+                if !ctrl && on_calendar =>
+            {
+                Some(days_shift(date, -1))
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('L')
+                if !ctrl && on_calendar =>
+            {
+                Some(days_shift(date, 1))
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') if !ctrl && on_calendar => {
+                Some(days_shift(date, -7))
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') if !ctrl && on_calendar => {
+                Some(days_shift(date, 7))
+            }
+            KeyCode::Char('0') if !ctrl && on_calendar => {
+                use chrono::Datelike;
+                Some(
+                    date - chrono::Duration::days(date.weekday().num_days_from_monday() as i64),
+                )
+            }
+            KeyCode::Char('$') if !ctrl && on_calendar => {
+                use chrono::Datelike;
+                Some(
+                    date + chrono::Duration::days(
+                        (6 - date.weekday().num_days_from_monday()) as i64,
+                    ),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_events_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') if !ctrl => {
+                self.move_occurrence_selection(false)
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') if !ctrl => {
+                self.move_occurrence_selection(true)
+            }
+            _ => {}
+        }
+    }
+
+    fn move_occurrence_selection(&mut self, forward: bool) {
+        let (rows, _) = self.list_rows();
+        let entries: Vec<OccKey> = rows
+            .iter()
+            .filter(|r| r.kind == RowKind::Item)
+            .filter_map(|r| r.occurrence)
+            .collect();
+        let target = if let Some(current) = self.selected_occ {
+            if let Some(pos) = entries.iter().position(|key| *key == current) {
+                if forward {
+                    entries.get(pos + 1).copied()
+                } else {
+                    pos.checked_sub(1).and_then(|p| entries.get(p).copied())
+                }
+            } else {
+                None
+            }
+        } else if forward {
+            entries
+                .iter()
+                .find(|key| key.display_date > self.selected_day)
+                .copied()
+        } else {
+            entries
+                .iter()
+                .rev()
+                .find(|key| key.display_date < self.selected_day)
+                .copied()
+        };
+        if let Some(key) = target {
+            self.selected_day = key.display_date;
+            self.selected_occ = Some(key);
+            self.ensure_visible();
+        }
+    }
+
+    fn begin_add(&mut self) {
+        self.mode = Mode::Prompt(PromptState {
+            message: "Enter start time ([hh:mm] or [hhmm]), leave blank for an all-day event:"
+                .into(),
+            input: String::new(),
+            cursor: 0,
+            error: None,
+            kind: PromptKind::AddStart,
+        });
+    }
+
+    fn begin_edit(&mut self) {
+        let Some(key) = self.selected_occ else {
+            return;
+        };
+        let Some(event) = self.db.event(key.event_index).cloned() else {
+            return;
+        };
+        if event.is_all_day() {
+            self.start_prompt(
+                PromptKind::EditSummary {
+                    index: key.event_index,
+                },
+                "Enter the new item description:",
+                event.summary,
+            );
+        } else {
+            let idx = key.event_index;
+            self.mode = Mode::Choice(ChoiceState {
+                message: "Edit: (1) Start time, (2) End time, (3) Description, (4) Move?".into(),
+                options: vec![
+                    ('1', ChoiceAction::EditStart(idx)),
+                    ('2', ChoiceAction::EditEnd(idx)),
+                    ('3', ChoiceAction::EditSummary(idx)),
+                    ('4', ChoiceAction::EditMove(idx)),
+                ],
+            });
+        }
+    }
+
+    fn begin_delete(&mut self) {
+        let Some(key) = self.selected_occ else {
+            return;
+        };
+        let Some(event) = self.db.event(key.event_index) else {
+            return;
+        };
+        if event.recurrence.is_some() {
+            self.mode = Mode::Choice(ChoiceState {
+                message: "This item is recurrent. Delete (s)elected occurrence or (a)ll occurrences?"
+                    .into(),
+                options: vec![
+                    (
+                        's',
+                        ChoiceAction::DeleteOccurrence {
+                            index: key.event_index,
+                            occurrence_date: key.occurrence_date,
+                        },
+                    ),
+                    ('a', ChoiceAction::DeleteAll(key.event_index)),
+                ],
+            });
+        } else {
+            self.mode = Mode::Choice(ChoiceState {
+                message: "Confirm deletion. Delete (s)elected occurrence? Press (s) to confirm."
+                    .into(),
+                options: vec![('s', ChoiceAction::DeleteAll(key.event_index))],
+            });
+        }
+    }
+
+    fn view_selected(&mut self) {
+        let Some(key) = self.selected_occ else {
+            return;
+        };
+        let Some(event) = self.db.event(key.event_index) else {
+            return;
+        };
+        let day = key.display_date;
+        let text = if event.is_all_day() {
+            format!(
+                "{} {} (весь день){}",
+                crate::ui::format_date_public(day),
+                event.summary,
+                if event.recurrence.is_some() { " [повтор]" } else { "" }
+            )
+        } else {
+            let occurrence = Occurrence {
+                event_index: key.event_index,
+                occurrence_date: key.occurrence_date,
+                start: event.occurrence_start(key.occurrence_date),
+                end: event.occurrence_end(key.occurrence_date),
+            };
+            format!(
+                "{} {}–{} {}{}",
+                crate::ui::format_date_public(occurrence.start.date()),
+                hhmm(occurrence.start),
+                hhmm(occurrence.end),
+                event.summary,
+                if event.recurrence.is_some() { " [повтор]" } else { "" }
+            )
+        };
+        self.message = Some(text);
+    }
+
+    fn start_prompt(&mut self, kind: PromptKind, message: &str, initial: String) {
+        let cursor = initial.len();
+        self.mode = Mode::Prompt(PromptState {
+            message: message.into(),
+            input: initial,
+            cursor,
+            error: None,
+            kind,
+        });
+    }
+
+    fn handle_prompt_key(&mut self, key: KeyEvent) {
+        let Mode::Prompt(prompt) = &mut self.mode else {
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G')) {
+            self.mode = Mode::Normal;
+            return;
+        }
+        let backspace = |prompt: &mut PromptState| {
+            prompt.error = None;
+            if prompt.cursor > 0 {
+                let prev = prompt.input[..prompt.cursor]
+                    .char_indices()
+                    .next_back()
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                prompt.input.remove(prev);
+                prompt.cursor = prev;
+            }
+        };
+        let delete = |prompt: &mut PromptState| {
+            prompt.error = None;
+            if prompt.cursor < prompt.input.len() {
+                prompt.input.remove(prompt.cursor);
+            }
+        };
+        let left = |prompt: &mut PromptState| {
+            prompt.cursor = prompt.input[..prompt.cursor]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+        };
+        let right = |prompt: &mut PromptState| {
+            if prompt.cursor < prompt.input.len() {
+                prompt.cursor = prompt.input[prompt.cursor..]
+                    .char_indices()
+                    .nth(1)
+                    .map(|(i, _)| prompt.cursor + i)
+                    .unwrap_or(prompt.input.len());
+            }
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Enter => {
+                let prompt = match std::mem::replace(&mut self.mode, Mode::Normal) {
+                    Mode::Prompt(p) => p,
+                    _ => unreachable!(),
+                };
+                self.submit_prompt(prompt);
+            }
+            KeyCode::Backspace => backspace(prompt),
+            KeyCode::Char('h') | KeyCode::Char('H') if ctrl => backspace(prompt),
+            KeyCode::Delete => delete(prompt),
+            KeyCode::Char('d') | KeyCode::Char('D') if ctrl => delete(prompt),
+            KeyCode::Left => left(prompt),
+            KeyCode::Char('b') | KeyCode::Char('B') if ctrl => left(prompt),
+            KeyCode::Right => right(prompt),
+            KeyCode::Char('f') | KeyCode::Char('F') if ctrl => right(prompt),
+            KeyCode::Home => prompt.cursor = 0,
+            KeyCode::Char('a') | KeyCode::Char('A') if ctrl => prompt.cursor = 0,
+            KeyCode::End => prompt.cursor = prompt.input.len(),
+            KeyCode::Char('e') | KeyCode::Char('E') if ctrl => prompt.cursor = prompt.input.len(),
+            KeyCode::Char('u') | KeyCode::Char('U') if ctrl => {
+                prompt.error = None;
+                prompt.input.drain(..prompt.cursor);
+                prompt.cursor = 0;
+            }
+            KeyCode::Char('k') | KeyCode::Char('K') if ctrl => {
+                prompt.error = None;
+                prompt.input.truncate(prompt.cursor);
+            }
+            KeyCode::Char('w') | KeyCode::Char('W') if ctrl => {
+                prompt.error = None;
+                let prefix = &prompt.input[..prompt.cursor];
+                let trimmed = prefix.trim_end_matches(' ');
+                let start = trimmed.rfind(' ').map(|i| i + 1).unwrap_or(0);
+                prompt.input.replace_range(start..prompt.cursor, "");
+                prompt.cursor = start;
+            }
+            KeyCode::Char(c)
+                if !ctrl
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                prompt.input.insert(prompt.cursor, c);
+                prompt.cursor += c.len_utf8();
+                prompt.error = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn submit_prompt(&mut self, prompt: PromptState) {
+        let input = prompt.input.clone();
+        match prompt.kind.clone() {
+            PromptKind::AddStart => {
+                if input.trim().is_empty() {
+                    let date = self.selected_day;
+                    let start = date.and_hms_opt(0, 0, 0).expect("midnight is valid");
+                    let end = (date.succ_opt().unwrap_or(date))
+                        .and_hms_opt(0, 0, 0)
+                        .expect("midnight is valid");
+                    self.start_prompt(
+                        PromptKind::AddSummary {
+                            start,
+                            end,
+                            all_day: true,
+                        },
+                        "Enter description:",
+                        String::new(),
+                    );
+                } else {
+                    match parse_start(&input, self.selected_day) {
+                        Ok(start) => self.start_prompt(
+                            PromptKind::AddEnd { start },
+                            "Enter end time as date (and/or time) or duration ('?' for input formats):",
+                            String::new(),
+                        ),
+                        Err(err) => self.fail_prompt(prompt, err.to_string()),
+                    }
+                }
+            }
+            PromptKind::AddEnd { start } => {
+                if input.trim() == "?" {
+                    let mut next = prompt;
+                    next.input.clear();
+                    next.cursor = 0;
+                    next.error = Some(
+                        "Time: hh:mm (hh: or :mm) or hhmm. Duration: +mm, +hh:mm, +??d??h??m."
+                            .into(),
+                    );
+                    self.mode = Mode::Prompt(next);
+                    return;
+                }
+                match parse_end(&input, start) {
+                    Ok(end) => self.start_prompt(
+                        PromptKind::AddSummary {
+                            start,
+                            end,
+                            all_day: false,
+                        },
+                        "Enter description:",
+                        String::new(),
+                    ),
+                    Err(err) => self.fail_prompt(prompt, err.to_string()),
+                }
+            }
+            PromptKind::AddSummary {
+                start,
+                end,
+                all_day,
+            } => {
+                if input.is_empty() {
+                    self.mode = Mode::Normal;
+                    return;
+                }
+                let result = if all_day {
+                    let id = self.db.next_event_id();
+                    self.db.add(Event::all_day(start.date(), id, input))
+                } else {
+                    match Event::timed(start, end, input) {
+                        Ok(event) => self.db.add(event),
+                        Err(err) => Err(err),
+                    }
+                };
+                match result {
+                    Ok(index) => {
+                        let event = &self.db.events()[index];
+                        let first_date = event.start_date();
+                        let key = OccKey {
+                            event_index: index,
+                            occurrence_date: first_date,
+                            display_date: first_date,
+                        };
+                        self.selected_day = first_date;
+                        self.selected_occ = Some(key);
+                        self.focus = Focus::Events;
+                        self.mode = Mode::Normal;
+                        self.message = None;
+                        self.refresh_after_mutation(Some(key));
+                    }
+                    Err(err) => self.fail_prompt(prompt, err.to_string()),
+                }
+            }
+            PromptKind::EditSummary { index } => {
+                let Some(mut event) = self.db.event(index).cloned() else {
+                    self.mode = Mode::Normal;
+                    return;
+                };
+                event.summary = input;
+                match self.db.update(index, event) {
+                    Ok(()) => {
+                        self.mode = Mode::Normal;
+                        self.message = None;
+                        self.refresh_after_mutation(None);
+                    }
+                    Err(err) => self.fail_prompt(prompt, err.to_string()),
+                }
+            }
+            PromptKind::EditStart { index } => {
+                if input.trim().is_empty() {
+                    self.mode = Mode::Normal;
+                    return;
+                }
+                let Some(mut event) = self.db.event(index).cloned() else {
+                    self.mode = Mode::Normal;
+                    return;
+                };
+                let new_start = match parse_start_edit(&input, event.start) {
+                    Ok(start) => start,
+                    Err(err) => {
+                        self.fail_prompt(prompt, err.to_string());
+                        return;
+                    }
+                };
+                if let Some(rule) = &event.recurrence {
+                    if !rule.matches(event.start.date(), new_start.date()) {
+                        self.fail_prompt(
+                            prompt,
+                            format!(
+                                "Repetition must begin on start day ({}); any change discarded.",
+                                crate::ui::format_date_public(new_start.date())
+                            ),
+                        );
+                        return;
+                    }
+                }
+                let old_end = event.end_on_start();
+                if new_start > old_end {
+                    self.fail_prompt(
+                        prompt,
+                        "Invalid time: start time must come before end time!".into(),
+                    );
+                    return;
+                }
+                event.duration_secs = duration_between(new_start, old_end);
+                event.start = new_start;
+                match self.db.update(index, event) {
+                    Ok(()) => {
+                        let key = OccKey {
+                            event_index: index,
+                            occurrence_date: new_start.date(),
+                            display_date: new_start.date(),
+                        };
+                        self.selected_day = new_start.date();
+                        self.focus = Focus::Events;
+                        self.mode = Mode::Normal;
+                        self.refresh_after_mutation(Some(key));
+                    }
+                    Err(err) => self.fail_prompt(prompt, err.to_string()),
+                }
+            }
+            PromptKind::EditEnd { index } => {
+                let Some(mut event) = self.db.event(index).cloned() else {
+                    self.mode = Mode::Normal;
+                    return;
+                };
+                if input.trim().ends_with('?') {
+                    let mut next = prompt;
+                    next.input = format_edit_dt(event.end_on_start());
+                    next.cursor = next.input.len();
+                    next.error = Some(
+                        "Date: YYYY-MM-DD (and/or time), year or month may be omitted. Time: hh:mm (hh: or :mm) or hhmm. Duration: +mm, +hh:mm, +??d??h??m."
+                            .into(),
+                    );
+                    self.mode = Mode::Prompt(next);
+                    return;
+                }
+                match parse_end(&input, event.start) {
+                    Ok(new_end) => {
+                        let duration = duration_between(event.start, new_end);
+                        if duration < 0 {
+                            self.fail_prompt(
+                                prompt,
+                                "Invalid date: end time must come after start time.".to_string(),
+                            );
+                            return;
+                        }
+                        event.duration_secs = duration;
+                        match self.db.update(index, event) {
+                            Ok(()) => {
+                                self.mode = Mode::Normal;
+                                self.refresh_after_mutation(None);
+                            }
+                            Err(err) => self.fail_prompt(prompt, err.to_string()),
+                        }
+                    }
+                    Err(err) => self.fail_prompt(prompt, err.to_string()),
+                }
+            }
+            PromptKind::Move { index } => {
+                if input.trim().is_empty() {
+                    self.mode = Mode::Normal;
+                    return;
+                }
+                let Some(mut event) = self.db.event(index).cloned() else {
+                    self.mode = Mode::Normal;
+                    return;
+                };
+                let new_start = match parse_start_edit(&input, event.start) {
+                    Ok(start) => start,
+                    Err(err) => {
+                        self.fail_prompt(prompt, err.to_string());
+                        return;
+                    }
+                };
+                if let Some(rule) = &event.recurrence {
+                    if !rule.matches(event.start.date(), new_start.date()) {
+                        self.fail_prompt(
+                            prompt,
+                            format!(
+                                "Repetition must begin on start day ({}); any change discarded.",
+                                crate::ui::format_date_public(new_start.date())
+                            ),
+                        );
+                        return;
+                    }
+                }
+                event.start = new_start;
+                match self.db.update(index, event) {
+                    Ok(()) => {
+                        let key = OccKey {
+                            event_index: index,
+                            occurrence_date: new_start.date(),
+                            display_date: new_start.date(),
+                        };
+                        self.selected_day = new_start.date();
+                        self.focus = Focus::Events;
+                        self.mode = Mode::Normal;
+                        self.refresh_after_mutation(Some(key));
+                    }
+                    Err(err) => self.fail_prompt(prompt, err.to_string()),
+                }
+            }
+        }
+    }
+
+    fn fail_prompt(&mut self, mut prompt: PromptState, error: String) {
+        prompt.error = Some(error);
+        self.mode = Mode::Prompt(prompt);
+    }
+
+    fn handle_choice_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc || key.code == KeyCode::Enter {
+            self.mode = Mode::Normal;
+            return;
+        }
+        let KeyCode::Char(c) = key.code else {
+            return;
+        };
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return;
+        }
+        let action = match &self.mode {
+            Mode::Choice(choice) => choice
+                .options
+                .iter()
+                .find(|(key, _)| *key == c)
+                .map(|(_, action)| action.clone()),
+            _ => None,
+        };
+        if let Some(action) = action {
+            self.execute_choice(action);
+        }
+    }
+
+    fn execute_choice(&mut self, action: ChoiceAction) {
+        self.mode = Mode::Normal;
+        match action {
+            ChoiceAction::EditStart(index) => {
+                let initial = self
+                    .db
+                    .event(index)
+                    .map(|e| format_edit_dt(e.start))
+                    .unwrap_or_default();
+                self.start_prompt(
+                    PromptKind::EditStart { index },
+                    "Enter start date [YYYY-MM-DD] and/or time ([hh:mm] or [hhmm]):",
+                    initial,
+                )
+            }
+            ChoiceAction::EditEnd(index) => {
+                let initial = self
+                    .db
+                    .event(index)
+                    .map(|e| format_edit_dt(e.end_on_start()))
+                    .unwrap_or_default();
+                self.start_prompt(
+                    PromptKind::EditEnd { index },
+                    "Enter end date (and/or time) or duration ('?' for input formats):",
+                    initial,
+                )
+            }
+            ChoiceAction::EditSummary(index) => {
+                let initial = self
+                    .db
+                    .event(index)
+                    .map(|e| e.summary.clone())
+                    .unwrap_or_default();
+                self.start_prompt(
+                    PromptKind::EditSummary { index },
+                    "Enter the new item description:",
+                    initial,
+                );
+            }
+            ChoiceAction::EditMove(index) => {
+                let initial = self
+                    .db
+                    .event(index)
+                    .map(|e| format_edit_dt(e.start))
+                    .unwrap_or_default();
+                self.start_prompt(
+                    PromptKind::Move { index },
+                    "Enter start date [YYYY-MM-DD] and/or time ([hh:mm] or [hhmm]):",
+                    initial,
+                )
+            }
+            ChoiceAction::DeleteOccurrence {
+                index,
+                occurrence_date,
+            } => {
+                let Some(mut event) = self.db.event(index).cloned() else {
+                    return;
+                };
+                if !event.exceptions.contains(&occurrence_date) {
+                    event.exceptions.push(occurrence_date);
+                }
+                if let Err(err) = self.db.update(index, event) {
+                    self.message = Some(err.to_string());
+                    return;
+                }
+                self.selected_occ = None;
+                self.refresh_after_mutation(None);
+            }
+            ChoiceAction::DeleteAll(index) => {
+                if let Err(err) = self.db.remove(index) {
+                    self.message = Some(err.to_string());
+                    return;
+                }
+                self.selected_occ = None;
+                self.refresh_after_mutation(None);
+            }
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let lay = ui::layout(self.screen);
+        match mouse.kind {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                if contains(lay.list, mouse.column, mouse.row) {
+                    let (rows, height) = self.list_rows();
+                    if height == 0 {
+                        return;
+                    }
+                    let max_scroll = rows.len().saturating_sub(height);
+                    if mouse.kind == MouseEventKind::ScrollDown {
+                        self.scroll = (self.scroll + 3).min(max_scroll);
+                    } else {
+                        self.scroll = self.scroll.saturating_sub(3);
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.message = None;
+                if contains(lay.calendar_header, mouse.column, mouse.row) {
+                    self.focus = Focus::Calendar;
+                    return;
+                }
+                if contains(lay.right_header, mouse.column, mouse.row) {
+                    self.focus = Focus::Events;
+                    return;
+                }
+                if contains(lay.calendar, mouse.column, mouse.row) {
+                    let geom = ui::calendar_geometry(lay.calendar, self.selected_day);
+                    if let Some((_, date)) = geom
+                        .cells
+                        .iter()
+                        .find(|(rect, _)| contains(*rect, mouse.column, mouse.row))
+                    {
+                        self.focus = Focus::Calendar;
+                        self.set_selected_day(*date);
+                    }
+                    return;
+                }
+                if contains(lay.list, mouse.column, mouse.row) {
+                    let row_in_view = (mouse.row - lay.list.y) as usize;
+                    let row_idx = self.scroll + row_in_view;
+                    let (rows, _) = self.list_rows();
+                    let Some(row) = rows.get(row_idx).cloned() else {
+                        return;
+                    };
+                    if row.kind == RowKind::Blank {
+                        return;
+                    }
+                    if let Some(key) = row.occurrence {
+                        self.selected_day = key.display_date;
+                        self.selected_occ = Some(key);
+                        self.focus = Focus::Events;
+                        self.ensure_visible();
+                    } else {
+                        self.focus = Focus::Events;
+                        if row.day != self.selected_day {
+                            self.set_selected_day(row.day);
+                            self.focus = Focus::Events;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn contains(rect: Rect, x: u16, y: u16) -> bool {
+    x >= rect.x
+        && y >= rect.y
+        && x < rect.x.saturating_add(rect.width)
+        && y < rect.y.saturating_add(rect.height)
+}
+
+fn format_edit_dt(dt: NaiveDateTime) -> String {
+    use chrono::{Datelike, Timelike};
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute()
+    )
+}
+
+fn hhmm(dt: NaiveDateTime) -> String {
+    use chrono::Timelike;
+    format!("{:02}:{:02}", dt.hour(), dt.minute())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Frequency, ItemKind, Recurrence};
+    use chrono::NaiveDate;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    fn test_app(name: &str) -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "rcal-ui-test-{}-{}-{}",
+            name,
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("apts");
+        let db = Db::open(&path).unwrap();
+        let mut app = App::new_on(db, date(2026, 12, 24));
+        app.set_screen(80, 24);
+        (app, path)
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn ch(app: &mut App, c: char) {
+        press(app, KeyCode::Char(c));
+    }
+
+    fn text(app: &mut App, s: &str) {
+        for c in s.chars() {
+            ch(app, c);
+        }
+    }
+
+    fn ctrl(app: &mut App, c: char) {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    fn click(app: &mut App, x: u16, y: u16) {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn calendar_moves_selection_and_focuses_matching_day() {
+        let (mut app, path) = test_app("sync");
+        app.db.add_all_day(date(2026, 12, 24), "Сегодня").unwrap();
+        app.db.add_all_day(date(2026, 12, 25), "Завтра").unwrap();
+        app.set_selected_day(date(2026, 12, 24));
+        assert_eq!(app.selected_occ.unwrap().event_index, 0);
+
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.selected_day, date(2026, 12, 25));
+        assert_eq!(app.selected_occ.unwrap().event_index, 1);
+        assert_eq!(app.focus, Focus::Calendar);
+
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Events);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.selected_day, date(2026, 12, 24));
+        assert_eq!(app.selected_occ.unwrap().event_index, 0);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.selected_day, date(2026, 12, 24));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn month_week_and_today_navigation_work() {
+        let (mut app, path) = test_app("nav");
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.selected_day, date(2027, 1, 24));
+        press(&mut app, KeyCode::Char('M'));
+        assert_eq!(app.selected_day, date(2026, 12, 24));
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(app.selected_day, date(2026, 12, 31));
+        ctrl(&mut app, 'g');
+        assert_eq!(app.selected_day, date(2026, 12, 24));
+        ch(&mut app, 'q');
+        assert!(app.quit);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn add_all_day_flow_is_persisted_and_selected() {
+        let (mut app, path) = test_app("add-all-day");
+        ch(&mut app, 'a');
+        assert!(app.mode.is_prompt());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.mode.is_prompt());
+        text(&mut app, "Праздник");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.mode.is_normal());
+        assert_eq!(app.db.events().len(), 1);
+        let event = &app.db.events()[0];
+        assert_eq!(event.summary, "Праздник");
+        assert_eq!(event.kind, ItemKind::AllDay { id: 1 });
+        assert_eq!(app.selected_day, date(2026, 12, 24));
+        assert_eq!(app.selected_occ.unwrap().event_index, 0);
+        assert_eq!(app.focus, Focus::Events);
+        let reopened = Db::open(&path).unwrap();
+        assert_eq!(reopened.events().len(), 1);
+        assert_eq!(reopened.events()[0].summary, "Праздник");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn add_timed_flow_parses_time_and_end() {
+        let (mut app, path) = test_app("add-timed");
+        ch(&mut app, 'a');
+        text(&mut app, "09:30");
+        press(&mut app, KeyCode::Enter);
+        text(&mut app, "10:15");
+        press(&mut app, KeyCode::Enter);
+        text(&mut app, "Встреча");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.mode.is_normal());
+        let event = &app.db.events()[0];
+        assert_eq!(event.summary, "Встреча");
+        assert_eq!(event.start.time().to_string(), "09:30:00");
+        assert_eq!(event.end_on_start().time().to_string(), "10:15:00");
+        assert_eq!(event.duration_secs, 45 * 60);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn prompt_editing_is_unicode_character_aware() {
+        let (mut app, path) = test_app("unicode");
+        ch(&mut app, 'a');
+        text(&mut app, "Ёж");
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Left);
+        text(&mut app, "е");
+        let Mode::Prompt(prompt) = &app.mode else {
+            panic!("prompt expected");
+        };
+        assert_eq!(prompt.input, "еЁ");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.mode.is_normal());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn invalid_start_stays_in_prompt_with_error() {
+        let (mut app, path) = test_app("invalid");
+        ch(&mut app, 'a');
+        text(&mut app, "99:99");
+        press(&mut app, KeyCode::Enter);
+        let Mode::Prompt(prompt) = &app.mode else {
+            panic!("prompt expected");
+        };
+        assert!(prompt.error.is_some());
+        assert_eq!(prompt.input, "99:99");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn edit_description_and_delete_confirm() {
+        let (mut app, path) = test_app("edit-delete");
+        app.db.add_all_day(date(2026, 12, 24), "Старое").unwrap();
+        app.set_selected_day(date(2026, 12, 24));
+        ch(&mut app, 'e');
+        assert!(app.mode.is_normal(), "edit only works in the events panel");
+        press(&mut app, KeyCode::Tab);
+        ch(&mut app, 'e');
+        for _ in 0.."Старое".chars().count() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        text(&mut app, "Новое");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.db.events()[0].summary, "Новое");
+        ch(&mut app, 'd');
+        assert!(app.mode.is_choice());
+        ch(&mut app, 's');
+        assert!(app.db.events().is_empty());
+        assert!(app.mode.is_normal());
+        assert!(app.selected_occ.is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn deleting_one_recurring_occurrence_adds_exception() {
+        let (mut app, path) = test_app("delete-recurring");
+        use chrono::Duration;
+        let start = date(2026, 12, 24).and_hms_opt(9, 0, 0).unwrap();
+        let mut event = Event::timed_with_duration(start, 3600, "Ежедневно");
+        event.recurrence = Some(Recurrence {
+            frequency: Frequency::Daily,
+            interval: 1,
+            until: None,
+            by_month: vec![],
+            by_month_day: vec![],
+            by_week_day: vec![],
+        });
+        app.db.add(event).unwrap();
+        app.set_selected_day(date(2026, 12, 24));
+        press(&mut app, KeyCode::Tab);
+        ch(&mut app, 'd');
+        ch(&mut app, 's');
+        let event = &app.db.events()[0];
+        assert_eq!(event.exceptions, vec![date(2026, 12, 24)]);
+        assert!(app.db.occurrences_on_day(date(2026, 12, 24)).is_empty());
+        assert_eq!(
+            app.db.occurrences_on_day(date(2026, 12, 24) + Duration::days(1)).len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn mouse_clicks_calendar_and_headers() {
+        let (mut app, path) = test_app("mouse-calendar");
+        let lay = ui::layout(app.screen);
+        let geom = ui::calendar_geometry(lay.calendar, app.selected_day);
+        let (rect, _target) = geom
+            .cells
+            .iter()
+            .find(|(_, d)| *d == date(2026, 12, 31))
+            .copied()
+            .unwrap();
+        click(&mut app, rect.x + 1, rect.y);
+        assert_eq!(app.selected_day, date(2026, 12, 31));
+        assert_eq!(app.focus, Focus::Calendar);
+
+        click(&mut app, lay.right_header.x + 2, lay.right_header.y);
+        assert_eq!(app.focus, Focus::Events);
+        click(&mut app, lay.calendar_header.x + 2, lay.calendar_header.y);
+        assert_eq!(app.focus, Focus::Calendar);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn mouse_clicks_event_and_wheel_scrolls() {
+        let (mut app, path) = test_app("mouse-list");
+        for offset in 0..20 {
+            app.db
+                .add_all_day(date(2026, 12, 24) + chrono::Duration::days(offset), format!("День {offset}"))
+                .unwrap();
+        }
+        app.set_selected_day(date(2026, 12, 24));
+        let lay = ui::layout(app.screen);
+        let rows = ui::build_rows(&app.db, app.selected_day, app.selected_occ, lay.list.width);
+        let target = rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.occurrence.is_some_and(|k| k.display_date == date(2026, 12, 26)))
+            .unwrap();
+        let target_key = target.1.occurrence.unwrap();
+        let visible_row = target.0 - app.scroll;
+        assert!(visible_row < lay.list.height as usize);
+        click(&mut app, lay.list.x + 2, lay.list.y + visible_row as u16);
+        assert_eq!(app.selected_day, target_key.display_date);
+        assert_eq!(app.selected_occ, Some(target_key));
+        assert_eq!(app.focus, Focus::Events);
+        let before = app.scroll;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: lay.list.x + 2,
+            row: lay.list.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.scroll > before);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn add_with_empty_summary_is_cancelled_like_calcurse() {
+        let (mut app, path) = test_app("add-empty");
+        ch(&mut app, 'a');
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.mode.is_normal());
+        assert!(app.db.events().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn edit_start_keeps_end_fixed_and_rejects_start_after_end() {
+        let (mut app, path) = test_app("edit-start");
+        app.db
+            .add_timed(
+                date(2026, 12, 24).and_hms_opt(9, 0, 0).unwrap(),
+                date(2026, 12, 24).and_hms_opt(10, 30, 0).unwrap(),
+                "Встреча",
+            )
+            .unwrap();
+        app.set_selected_day(date(2026, 12, 24));
+        press(&mut app, KeyCode::Tab);
+        ch(&mut app, 'e');
+        ch(&mut app, '1');
+        ctrl(&mut app, 'u');
+        text(&mut app, "08:30");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.mode.is_normal());
+        let event = &app.db.events()[0];
+        assert_eq!(event.start.time().to_string(), "08:30:00");
+        assert_eq!(event.end_on_start().time().to_string(), "10:30:00");
+        assert_eq!(event.duration_secs, 2 * 3600);
+
+        ch(&mut app, 'e');
+        ch(&mut app, '1');
+        ctrl(&mut app, 'u');
+        text(&mut app, "11:00");
+        press(&mut app, KeyCode::Enter);
+        let Mode::Prompt(prompt) = &app.mode else {
+            panic!("prompt expected");
+        };
+        assert!(prompt.error.as_deref().unwrap().contains("start time"));
+        assert_eq!(app.db.events()[0].start.time().to_string(), "08:30:00");
+        press(&mut app, KeyCode::Esc);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn edit_move_preserves_duration_and_updates_selection() {
+        let (mut app, path) = test_app("edit-move");
+        app.db
+            .add_timed(
+                date(2026, 12, 24).and_hms_opt(9, 0, 0).unwrap(),
+                date(2026, 12, 24).and_hms_opt(10, 0, 0).unwrap(),
+                "Встреча",
+            )
+            .unwrap();
+        app.set_selected_day(date(2026, 12, 24));
+        press(&mut app, KeyCode::Tab);
+        ch(&mut app, 'e');
+        ch(&mut app, '4');
+        ctrl(&mut app, 'u');
+        text(&mut app, "2026-12-25");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.mode.is_normal());
+        let event = &app.db.events()[0];
+        assert_eq!(event.start.date(), date(2026, 12, 25));
+        assert_eq!(event.start.time().to_string(), "09:00:00");
+        assert_eq!(event.duration_secs, 3600);
+        assert_eq!(app.selected_day, date(2026, 12, 25));
+        assert_eq!(app.selected_occ.unwrap().display_date, date(2026, 12, 25));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn prompt_supports_calcurse_line_editing_keys() {
+        let (mut app, path) = test_app("prompt-keys");
+        ch(&mut app, 'a');
+        text(&mut app, "09:30");
+        ctrl(&mut app, 'a');
+        ch(&mut app, '1');
+        assert_eq!(prompt_input(&app), "109:30");
+        ctrl(&mut app, 'e');
+        text(&mut app, " x");
+        ctrl(&mut app, 'w');
+        assert_eq!(prompt_input(&app), "109:30 ");
+        ctrl(&mut app, 'k');
+        assert_eq!(prompt_input(&app), "109:30 ");
+        ctrl(&mut app, 'a');
+        ctrl(&mut app, 'k');
+        assert_eq!(prompt_input(&app), "");
+        text(&mut app, "12:00");
+        ctrl(&mut app, 'u');
+        assert_eq!(prompt_input(&app), "");
+        press(&mut app, KeyCode::Esc);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn prompt_input(app: &App) -> String {
+        match &app.mode {
+            Mode::Prompt(p) => p.input.clone(),
+            _ => panic!("prompt expected"),
+        }
+    }
+
+    #[test]
+    fn events_panel_shares_calendar_date_navigation() {
+        let (mut app, path) = test_app("events-nav");
+        app.db.add_all_day(date(2026, 12, 24), "Сегодня").unwrap();
+        app.db.add_all_day(date(2026, 12, 31), "Неделя").unwrap();
+        app.set_selected_day(date(2026, 12, 24));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Events);
+        ch(&mut app, 'w');
+        assert_eq!(app.selected_day, date(2026, 12, 31));
+        assert_eq!(app.selected_occ.unwrap().display_date, date(2026, 12, 31));
+        ctrl(&mut app, 'g');
+        assert_eq!(app.selected_day, date(2026, 12, 24));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}

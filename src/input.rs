@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 
 use crate::model::add_seconds;
@@ -9,7 +9,10 @@ pub fn parse_clock(input: &str) -> Option<NaiveTime> {
         return None;
     }
     let (hour, minute) = if let Some((h, m)) = s.split_once(':') {
-        if m.contains(':') || !h.chars().all(|c| c.is_ascii_digit()) || !m.chars().all(|c| c.is_ascii_digit()) {
+        if m.contains(':')
+            || !h.chars().all(|c| c.is_ascii_digit())
+            || !m.chars().all(|c| c.is_ascii_digit())
+        {
             return None;
         }
         (h, m)
@@ -22,8 +25,16 @@ pub fn parse_clock(input: &str) -> Option<NaiveTime> {
     } else {
         return None;
     };
-    let h: u32 = if hour.is_empty() { 0 } else { hour.parse().ok()? };
-    let m: u32 = if minute.is_empty() { 0 } else { minute.parse().ok()? };
+    let h: u32 = if hour.is_empty() {
+        0
+    } else {
+        hour.parse().ok()?
+    };
+    let m: u32 = if minute.is_empty() {
+        0
+    } else {
+        minute.parse().ok()?
+    };
     if h >= 24 || m >= 60 {
         return None;
     }
@@ -116,7 +127,10 @@ pub fn parse_end(input: &str, start: NaiveDateTime) -> Result<NaiveDateTime> {
     if let Some(time) = parse_clock(s) {
         let mut end = start.date().and_time(time);
         if end < start {
-            let next = start.date().succ_opt().ok_or_else(|| anyhow!("Invalid date."))?;
+            let next = start
+                .date()
+                .succ_opt()
+                .ok_or_else(|| anyhow!("Invalid date."))?;
             end = next.and_time(time);
         }
         return Ok(end);
@@ -198,9 +212,7 @@ pub fn shift_month(date: NaiveDate, delta_months: i32) -> NaiveDate {
     let total = date.year() * 12 + date.month0() as i32 + delta_months;
     let year = total.div_euclid(12);
     let month = total.rem_euclid(12) as u32 + 1;
-    let last = crate::model::days_in_month(
-        NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(date),
-    );
+    let last = crate::model::days_in_month(NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(date));
     let day = date.day().min(last);
     NaiveDate::from_ymd_opt(year, month, day).unwrap_or(date)
 }

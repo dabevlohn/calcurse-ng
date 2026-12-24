@@ -2,16 +2,14 @@ use std::io::{self, Stdout};
 
 use anyhow::Result;
 use crossterm::cursor;
-use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event,
-};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
-use ratatui::Terminal;
 
 use rcal::app::App;
 use rcal::db::Db;

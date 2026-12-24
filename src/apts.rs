@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{NaiveDate, NaiveTime};
 
 use crate::model::{Event, Frequency, ItemKind, Recurrence};
@@ -107,7 +107,9 @@ fn parse_line(line: &str) -> Result<Event> {
     };
 
     let (alarm, summary) = if timed {
-        let state = p.bump().ok_or_else(|| anyhow!("missing appointment state"))?;
+        let state = p
+            .bump()
+            .ok_or_else(|| anyhow!("missing appointment state"))?;
         let alarm = match state {
             '!' => true,
             '|' => false,
@@ -189,12 +191,7 @@ fn encode_line(event: &Event) -> Result<String> {
 
 fn fmt_date(date: NaiveDate) -> String {
     use chrono::Datelike;
-    format!(
-        "{:02}/{:02}/{:04}",
-        date.month(),
-        date.day(),
-        date.year()
-    )
+    format!("{:02}/{:02}/{:04}", date.month(), date.day(), date.year())
 }
 
 fn fmt_time(time: NaiveTime) -> String {
@@ -401,7 +398,9 @@ fn parse_recurrence_content(content: &str) -> Result<(Recurrence, Vec<NaiveDate>
             }
             let date_token = if token == "->" {
                 idx += 1;
-                *tokens.get(idx).ok_or_else(|| anyhow!("missing until date"))?
+                *tokens
+                    .get(idx)
+                    .ok_or_else(|| anyhow!("missing until date"))?
             } else {
                 &token[2..]
             };
@@ -495,7 +494,10 @@ mod tests {
         assert!(!appointment.alarm);
         let weekly = events.iter().find(|e| e.summary == "Weekly").unwrap();
         assert!(weekly.alarm);
-        assert_eq!(weekly.recurrence.as_ref().unwrap().frequency, Frequency::Weekly);
+        assert_eq!(
+            weekly.recurrence.as_ref().unwrap().frequency,
+            Frequency::Weekly
+        );
         let new_year = events.iter().find(|e| e.summary == "New Year").unwrap();
         assert_eq!(new_year.description.as_deref(), Some("deadbeef"));
         assert_eq!(new_year.kind, ItemKind::AllDay { id: 7 });

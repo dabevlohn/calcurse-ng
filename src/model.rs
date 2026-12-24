@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use chrono::{
     DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc,
 };
@@ -82,11 +82,7 @@ impl Event {
         if duration_secs < 0 {
             bail!("appointment ends before it starts");
         }
-        Ok(Self::timed_with_duration(
-            start,
-            duration_secs,
-            summary,
-        ))
+        Ok(Self::timed_with_duration(start, duration_secs, summary))
     }
 
     pub fn timed_with_duration(
@@ -194,9 +190,7 @@ impl Event {
             bail!("negative duration");
         }
         if let Some(note) = &self.description {
-            if note.is_empty()
-                || note.chars().any(|c| c.is_whitespace() || c == '>')
-            {
+            if note.is_empty() || note.chars().any(|c| c.is_whitespace() || c == '>') {
                 bail!("invalid note reference");
             }
         }

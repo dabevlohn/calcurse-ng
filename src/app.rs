@@ -5,10 +5,8 @@ use crossterm::event::{
 use ratatui::layout::Rect;
 
 use crate::db::Db;
-use crate::input::{
-    days_shift, parse_end, parse_start, parse_start_edit, shift_month, shift_year,
-};
-use crate::model::{duration_between, Event};
+use crate::input::{days_shift, parse_end, parse_start, parse_start_edit, shift_month, shift_year};
+use crate::model::{Event, duration_between};
 use crate::notes::{self, PendingNote};
 use crate::ui::{self, RowKind};
 
@@ -28,16 +26,26 @@ pub struct OccKey {
 #[derive(Debug, Clone)]
 pub enum PromptKind {
     AddStart,
-    AddEnd { start: NaiveDateTime },
+    AddEnd {
+        start: NaiveDateTime,
+    },
     AddSummary {
         start: NaiveDateTime,
         end: NaiveDateTime,
         all_day: bool,
     },
-    EditSummary { index: usize },
-    EditStart { index: usize },
-    EditEnd { index: usize },
-    Move { index: usize },
+    EditSummary {
+        index: usize,
+    },
+    EditStart {
+        index: usize,
+    },
+    EditEnd {
+        index: usize,
+    },
+    Move {
+        index: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -308,14 +316,10 @@ impl App {
             KeyCode::Char('M') if !ctrl => Some(shift_month(date, -1)),
             KeyCode::Char('y') if !ctrl => Some(shift_year(date, 1)),
             KeyCode::Char('Y') if !ctrl => Some(shift_year(date, -1)),
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('H')
-                if !ctrl && on_calendar =>
-            {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('H') if !ctrl && on_calendar => {
                 Some(days_shift(date, -7))
             }
-            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('L')
-                if !ctrl && on_calendar =>
-            {
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('L') if !ctrl && on_calendar => {
                 Some(days_shift(date, 7))
             }
             KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') if !ctrl && on_calendar => {
@@ -326,9 +330,7 @@ impl App {
             }
             KeyCode::Char('0') if !ctrl && on_calendar => {
                 use chrono::Datelike;
-                Some(
-                    date - chrono::Duration::days(date.weekday().num_days_from_monday() as i64),
-                )
+                Some(date - chrono::Duration::days(date.weekday().num_days_from_monday() as i64))
             }
             KeyCode::Char('$') if !ctrl && on_calendar => {
                 use chrono::Datelike;
@@ -440,8 +442,9 @@ impl App {
         };
         if event.recurrence.is_some() {
             self.mode = Mode::Choice(ChoiceState {
-                message: "This item is recurrent. Delete (s)elected occurrence or (a)ll occurrences?"
-                    .into(),
+                message:
+                    "This item is recurrent. Delete (s)elected occurrence or (a)ll occurrences?"
+                        .into(),
                 options: vec![
                     (
                         's',
@@ -645,9 +648,7 @@ impl App {
                 prompt.cursor = start;
             }
             KeyCode::Char(c)
-                if !ctrl
-                    && !key.modifiers.contains(KeyModifiers::ALT)
-                    && !c.is_control() =>
+                if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) && !c.is_control() =>
             {
                 prompt.input.insert(prompt.cursor, c);
                 prompt.cursor += c.len_utf8();
@@ -1333,7 +1334,9 @@ mod tests {
         assert_eq!(event.exceptions, vec![date(2026, 12, 24)]);
         assert!(app.db.occurrences_on_day(date(2026, 12, 24)).is_empty());
         assert_eq!(
-            app.db.occurrences_on_day(date(2026, 12, 24) + Duration::days(1)).len(),
+            app.db
+                .occurrences_on_day(date(2026, 12, 24) + Duration::days(1))
+                .len(),
             1
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1366,7 +1369,10 @@ mod tests {
         let (mut app, path) = test_app("mouse-list");
         for offset in 0..20 {
             app.db
-                .add_all_day(date(2026, 12, 24) + chrono::Duration::days(offset), format!("День {offset}"))
+                .add_all_day(
+                    date(2026, 12, 24) + chrono::Duration::days(offset),
+                    format!("День {offset}"),
+                )
                 .unwrap();
         }
         app.set_selected_day(date(2026, 12, 24));
@@ -1375,7 +1381,10 @@ mod tests {
         let target = rows
             .iter()
             .enumerate()
-            .find(|(_, row)| row.occurrence.is_some_and(|k| k.display_date == date(2026, 12, 26)))
+            .find(|(_, row)| {
+                row.occurrence
+                    .is_some_and(|k| k.display_date == date(2026, 12, 26))
+            })
             .unwrap();
         let target_key = target.1.occurrence.unwrap();
         let visible_row = target.0 - app.scroll;
@@ -1520,9 +1529,7 @@ mod tests {
     #[test]
     fn edit_note_saves_file_named_by_event_id_and_updates_apts() {
         let (mut app, path) = test_app("note-edit");
-        app.db
-            .add_all_day(date(2026, 12, 24), "Событие")
-            .unwrap();
+        app.db.add_all_day(date(2026, 12, 24), "Событие").unwrap();
         app.set_selected_day(date(2026, 12, 24));
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.focus, Focus::Events);
@@ -1566,9 +1573,7 @@ mod tests {
     #[test]
     fn note_edit_requires_events_panel_focus() {
         let (mut app, path) = test_app("note-focus");
-        app.db
-            .add_all_day(date(2026, 12, 24), "Событие")
-            .unwrap();
+        app.db.add_all_day(date(2026, 12, 24), "Событие").unwrap();
         app.set_selected_day(date(2026, 12, 24));
         ch(&mut app, 'n');
         assert!(app.take_note_edit().is_none());

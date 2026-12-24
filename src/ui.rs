@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use chrono::{Datelike, Duration, NaiveDate, Timelike};
+use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
-use ratatui::Frame;
 
 use crate::app::{App, Focus, Mode, OccKey};
 use crate::db::{Db, Occurrence};
@@ -18,8 +18,18 @@ const WINDOW_DAYS: i64 = 370;
 
 const WEEKDAYS: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 const MONTHS: [&str; 12] = [
-    "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август",
-    "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+    "Январь",
+    "Февраль",
+    "Март",
+    "Апрель",
+    "Май",
+    "Июнь",
+    "Июль",
+    "Август",
+    "Сентябрь",
+    "Октябрь",
+    "Ноябрь",
+    "Декабрь",
 ];
 
 pub fn base_style() -> Style {
@@ -109,8 +119,7 @@ pub fn calendar_geometry(area: Rect, selected_day: NaiveDate) -> CalendarGeometr
         .with_day(1)
         .expect("first day of month is valid");
     let last = first + Duration::days(days_in_month(first) as i64 - 1);
-    let start = first
-        - Duration::days(first.weekday().num_days_from_monday() as i64);
+    let start = first - Duration::days(first.weekday().num_days_from_monday() as i64);
     let span_days = (last - start).num_days() as u32 + 1;
     let week_count = span_days.div_ceil(7) as usize;
     let grid_width = (3 + week_count as u16 * 3).min(area.width);
@@ -227,12 +236,7 @@ fn boxed_line(content: &str, width: u16) -> String {
 }
 
 fn format_date_ru(date: NaiveDate) -> String {
-    format!(
-        "{:02}.{:02}.{:04}",
-        date.day(),
-        date.month(),
-        date.year()
-    )
+    format!("{:02}.{:02}.{:04}", date.day(), date.month(), date.year())
 }
 
 pub fn format_date_public(date: NaiveDate) -> String {
@@ -442,13 +446,7 @@ pub fn build_rows(
             }
         }
         if group_idx + 1 < group_count {
-            rows.push(make_row(
-                String::new(),
-                day,
-                None,
-                false,
-                RowKind::Blank,
-            ));
+            rows.push(make_row(String::new(), day, None, false, RowKind::Blank));
         }
     }
     rows
@@ -472,8 +470,7 @@ fn render_calendar(frame: &mut Frame, app: &App, layout: UiLayout) {
         title_style = title_style.add_modifier(Modifier::UNDERLINED);
     }
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(title, title_style)))
-            .alignment(Alignment::Center),
+        Paragraph::new(Line::from(Span::styled(title, title_style))).alignment(Alignment::Center),
         Rect {
             x: area.x,
             y: area.y,
@@ -497,9 +494,7 @@ fn render_calendar(frame: &mut Frame, app: &App, layout: UiLayout) {
             if x >= area.x + area.width {
                 break;
             }
-            if date.month() == app.selected_day.month()
-                && date.year() == app.selected_day.year()
-            {
+            if date.month() == app.selected_day.month() && date.year() == app.selected_day.year() {
                 let mut style = base;
                 if date == app.selected_day {
                     style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
@@ -616,10 +611,7 @@ fn render_bottom(frame: &mut Frame, app: &App, area: Rect) {
             if let Some(message) = &app.message {
                 tail_fit(message, width)
             } else if app.focus == Focus::Calendar {
-                tail_fit(
-                    "q Выход Tab События a Добавить ^G Сегодня hjkl Ход",
-                    width,
-                )
+                tail_fit("q Выход Tab События a Добавить ^G Сегодня hjkl Ход", width)
             } else {
                 tail_fit(
                     "q Выход Tab Календарь a Добавить e Изм. d Удал. n Заметка ↑↓ Выбор v Просмотр",
@@ -649,10 +641,7 @@ fn render_bottom(frame: &mut Frame, app: &App, area: Rect) {
         }
         Mode::View(_) => tail_fit("Esc/q Закрыть", width),
     };
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(line, base))),
-        area,
-    );
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(line, base))), area);
 }
 
 fn render_view(frame: &mut Frame, view: &crate::app::ViewState, area: Rect) {
@@ -720,9 +709,9 @@ mod tests {
     use crate::app::App;
     use crate::db::Db;
     use chrono::NaiveDate;
+    use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
-    use ratatui::Terminal;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -749,9 +738,7 @@ mod tests {
     fn render_to_buffer(app: &App, width: u16, height: u16) -> Buffer {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| render(frame, app))
-            .unwrap();
+        terminal.draw(|frame| render(frame, app)).unwrap();
         terminal.backend().buffer().clone()
     }
 
@@ -802,10 +789,16 @@ mod tests {
             .collect();
         assert_eq!(selected_rows.first().unwrap().kind, RowKind::Border);
         assert_eq!(selected_rows.last().unwrap().kind, RowKind::Border);
-        assert!(selected_rows
-            .iter()
-            .any(|r| r.text.contains("Второй") && r.selected));
-        assert!(!rows.iter().any(|r| r.day == date(2026, 12, 24) && r.kind == RowKind::Border));
+        assert!(
+            selected_rows
+                .iter()
+                .any(|r| r.text.contains("Второй") && r.selected)
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.day == date(2026, 12, 24) && r.kind == RowKind::Border)
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -816,7 +809,11 @@ mod tests {
         let geom = calendar_geometry(lay.calendar, date(2026, 12, 24));
         assert_eq!(geom.weeks.len(), 5);
         assert_eq!(geom.cells.len(), 31);
-        let cell31 = geom.cells.iter().find(|(_, d)| *d == date(2026, 12, 31)).unwrap();
+        let cell31 = geom
+            .cells
+            .iter()
+            .find(|(_, d)| *d == date(2026, 12, 31))
+            .unwrap();
         assert_eq!(cell31.0.y, lay.calendar.y + row_y(3));
         let feb = calendar_geometry(lay.calendar, date(2021, 2, 10));
         assert_eq!(feb.weeks.len(), 4);
@@ -848,7 +845,11 @@ mod tests {
         let buffer = render_to_buffer(&app, 80, 24);
         let mut gray = 0;
         for cell in &buffer.content {
-            assert_eq!(cell.bg, Color::Reset, "background must stay terminal default");
+            assert_eq!(
+                cell.bg,
+                Color::Reset,
+                "background must stay terminal default"
+            );
             if cell.symbol() != " " {
                 assert!(
                     matches!(cell.fg, Color::Gray | Color::Reset),

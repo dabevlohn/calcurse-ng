@@ -18,10 +18,7 @@ pub fn notes_dir(apts_path: &Path) -> PathBuf {
 }
 
 pub fn safe_token(token: &str) -> bool {
-    !token.is_empty()
-        && token != "."
-        && token != ".."
-        && !token.contains(['/', '\\', '\0'])
+    !token.is_empty() && token != "." && token != ".." && !token.contains(['/', '\\', '\0'])
 }
 
 /// All-day events use their `apts` `[id]`; timed appointments have no id in
@@ -183,12 +180,19 @@ mod tests {
         fs::write(notes.join("old"), "старый текст").unwrap();
 
         let pending = prepare_note_edit(&notes, Some("old"), "7", 0).unwrap();
-        assert_eq!(fs::read_to_string(&pending.edit_path).unwrap(), "старый текст");
+        assert_eq!(
+            fs::read_to_string(&pending.edit_path).unwrap(),
+            "старый текст"
+        );
         let edit_path = pending.edit_path.clone();
         fs::write(&edit_path, "новый текст").unwrap();
 
-        let target = save_note(&pending.notes_dir, &pending.token, &fs::read(&edit_path).unwrap())
-            .unwrap();
+        let target = save_note(
+            &pending.notes_dir,
+            &pending.token,
+            &fs::read(&edit_path).unwrap(),
+        )
+        .unwrap();
         assert_eq!(target, notes.join("7"));
         assert_eq!(fs::read_to_string(&target).unwrap(), "новый текст");
         drop(pending);

@@ -634,10 +634,10 @@ fn render_bottom(frame: &mut Frame, app: &App, area: Rect) {
             if let Some(message) = &app.message {
                 tail_fit(message, width)
             } else if app.focus == Focus::Calendar {
-                tail_fit("q Выход Tab События a Добавить ^G Сегодня hjkl Ход", width)
+                tail_fit("q Выход Tab События a Добавить ^G Сегодня hjkl Ход s Синх.", width)
             } else {
                 tail_fit(
-                    "q Выход Tab Кал. a Доб. e Изм. d Удал. n Зам. v Вид Space Метка i Имп. x Эксп. ↑↓",
+                    "q Выход Tab Кал. a Доб. e Изм. d Удал. n Зам. v Вид Space Метка i Имп. x Эксп. s Синх. ↑↓",
                     width,
                 )
             }

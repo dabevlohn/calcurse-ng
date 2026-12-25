@@ -16,3 +16,8 @@
 - M3: `DESCRIPTION` is the note content (notes stored in `notes/<token>`); export reads and import writes it back.
 - M4: `-n/--next` ported as pure `next_appointment` (timed-only, >now, 24h window, minutes rounded up) with golden tests; verified against `/usr/bin/calcurse -n`.
 - M4: other non-interactive calcurse flags (query/format/filter/purge/grep/dump/status/daemon) were skipped as each exceeds the <30-line rule.
+- M5: config is `~/.config/rcal/config.toml`, missing file creates a commented `0600` template and errors; `password_cmd` wins over `password` and runs via `sh -c` using its first output line.
+- M5: sync state lives next to `apts` as `caldav-state.toml` (uid, href, etag, content hash, last-synced); v1 never propagates deletions.
+- M5: same-UID differing content is a conflict only if both sides changed since the last state; newer `LAST-MODIFIED` wins, the loser is saved with a new UID and pushed in the same pass.
+- M5: manual sync only; `rcal --sync` or `s`/`S` in the UI (autosave frees calcurse's save key), synchronous, transport = ureq+rustls with PROPFIND/GET/PUT and ETag preconditions.
+- M5: no REPORT request; PROPFIND Depth 1 returns href+getetag and only new/changed ETags are GET-ed.

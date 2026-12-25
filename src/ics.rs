@@ -874,7 +874,6 @@ pub fn parse_ics(input: &str) -> Result<ParsedIcs> {
 
 pub fn import_into_db(db: &mut Db, input: &str) -> Result<ImportSummary> {
     let parsed = parse_ics(input)?;
-    let notes_dir = notes::notes_dir(db.path());
     let mut summary = ImportSummary {
         lines: parsed.lines,
         todos: parsed.todos,
@@ -883,22 +882,8 @@ pub fn import_into_db(db: &mut Db, input: &str) -> Result<ImportSummary> {
         ..Default::default()
     };
     for parsed_event in parsed.events {
-        let mut event = parsed_event.event;
-        if event.is_all_day() {
-            let id = db.next_event_id();
-            event.kind = ItemKind::AllDay { id };
-        }
-        let index = db.events().len();
-        if let Some(note) = parsed_event.note {
-            let token = notes::event_note_token(&event, index);
-            if !token.is_empty() {
-                notes::save_note(&notes_dir, &token, note.as_bytes())
-                    .with_context(|| format!("could not save note for imported event {index}"))?;
-                event.description = Some(token);
-            }
-        }
-        let is_event = event.is_all_day();
-        db.add(event)?;
+        let is_event = parsed_event.event.is_all_day();
+        add_parsed_event(db, parsed_event)?;
         if is_event {
             summary.events += 1;
         } else {
@@ -906,6 +891,48 @@ pub fn import_into_db(db: &mut Db, input: &str) -> Result<ImportSummary> {
         }
     }
     Ok(summary)
+}
+
+/// Add one parsed event to the database, assigning an all-day id and storing
+/// its note if present.
+pub fn add_parsed_event(db: &mut Db, parsed: ParsedEvent) -> Result<usize> {
+    let notes_dir = notes::notes_dir(db.path());
+    let mut event = parsed.event;
+    if event.is_all_day() {
+        let id = db.next_event_id();
+        event.kind = ItemKind::AllDay { id };
+    }
+    let index = db.events().len();
+    if let Some(note) = parsed.note {
+        let token = notes::event_note_token(&event, index);
+        if !token.is_empty() {
+            notes::save_note(&notes_dir, &token, note.as_bytes())
+                .with_context(|| format!("could not save note for imported event {index}"))?;
+            event.description = Some(token);
+        }
+    }
+    db.add(event)
+}
+
+/// Attach note contents to an event that will replace the event at `index`.
+pub fn attach_note_for_index(
+    db: &Db,
+    index: usize,
+    event: &mut Event,
+    note: Option<&str>,
+) -> Result<()> {
+    if let Some(note) = note {
+        let notes_dir = notes::notes_dir(db.path());
+        let token = notes::event_note_token(event, index);
+        if !token.is_empty() {
+            notes::save_note(&notes_dir, &token, note.as_bytes())
+                .with_context(|| format!("could not save note for event {index}"))?;
+            event.description = Some(token);
+        }
+    } else {
+        event.description = None;
+    }
+    Ok(())
 }
 
 fn fmt_ics_date(date: NaiveDate) -> String {

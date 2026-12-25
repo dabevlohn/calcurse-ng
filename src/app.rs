@@ -329,6 +329,10 @@ impl App {
                 self.begin_export();
                 return;
             }
+            KeyCode::Char('s') | KeyCode::Char('S') if !ctrl => {
+                self.sync_now();
+                return;
+            }
             _ => {}
         }
 
@@ -448,6 +452,19 @@ impl App {
                 ('a', ChoiceAction::ExportAll),
             ],
         });
+    }
+
+    fn sync_now(&mut self) {
+        match crate::caldav::sync_default(&mut self.db) {
+            Ok(report) => {
+                self.refresh_after_mutation(None);
+                self.message = Some(format!("Синхронизация: {}", report.line()));
+            }
+            Err(err) => {
+                self.refresh_after_mutation(None);
+                self.message = Some(format!("Синхронизация не удалась: {err}"));
+            }
+        }
     }
 
     fn begin_add(&mut self) {
@@ -1757,6 +1774,98 @@ mod tests {
         assert!(matches!(app.mode, Mode::View(_)));
         press(&mut app, KeyCode::Esc);
         assert!(app.mode.is_normal());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn ui_space_marks_events_and_export_marked_writes_ics() {
+        let (mut app, path) = test_app("marked-export");
+        app.db.add_all_day(date(2026, 12, 24), "Первый").unwrap();
+        app.db.add_all_day(date(2026, 12, 25), "Второй").unwrap();
+        app.set_selected_day(date(2026, 12, 24));
+        press(&mut app, KeyCode::Tab);
+        ch(&mut app, ' ');
+        let first = app.selected_occ.unwrap();
+        assert!(app.marked.contains(&first));
+        press(&mut app, KeyCode::Down);
+        ch(&mut app, ' ');
+        let second = app.selected_occ.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(app.marked.len(), 2);
+
+        let rows = ui::build_rows_marked(
+            &app.db,
+            app.selected_day,
+            app.selected_occ,
+            app.screen.width - 23,
+            &app.marked,
+        );
+        assert!(rows.iter().any(|r| r.text.contains("✓") && r.text.contains("Второй")));
+
+        ch(&mut app, 'x');
+        assert!(app.mode.is_choice());
+        ch(&mut app, 'm');
+        assert!(app.mode.is_prompt());
+        ctrl(&mut app, 'u');
+        let out = path.parent().unwrap().join("marked.ics");
+        text(&mut app, out.to_str().unwrap());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.mode.is_normal());
+        let exported = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(exported.matches("BEGIN:VEVENT").count(), 2);
+        assert!(exported.contains("SUMMARY:Первый"));
+        assert!(exported.contains("SUMMARY:Второй"));
+        assert!(exported.contains("UID:"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn ui_import_key_adds_events_and_reports_result() {
+        let (mut app, path) = test_app("import-ui");
+        let ics = path.parent().unwrap().join("import.ics");
+        std::fs::write(
+            &ics,
+            "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nDTSTART:20261224T090000\nDURATION:PT1H\nSUMMARY:Импорт\nEND:VEVENT\nEND:VCALENDAR\n",
+        )
+        .unwrap();
+        ch(&mut app, 'i');
+        assert!(app.mode.is_prompt());
+        text(&mut app, ics.to_str().unwrap());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.mode.is_normal());
+        assert_eq!(app.db.events().len(), 1);
+        assert_eq!(app.db.events()[0].summary, "Импорт");
+        assert!(app.message.as_deref().unwrap().contains("Импорт"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn ui_export_all_and_single_scope_work() {
+        let (mut app, path) = test_app("export-scope");
+        app.db.add_all_day(date(2026, 12, 24), "Один").unwrap();
+        app.db.add_all_day(date(2026, 12, 25), "Два").unwrap();
+        app.set_selected_day(date(2026, 12, 24));
+        press(&mut app, KeyCode::Tab);
+
+        ch(&mut app, 'x');
+        ch(&mut app, '1');
+        assert!(app.mode.is_prompt());
+        ctrl(&mut app, 'u');
+        let single = path.parent().unwrap().join("single.ics");
+        text(&mut app, single.to_str().unwrap());
+        press(&mut app, KeyCode::Enter);
+        let single_text = std::fs::read_to_string(&single).unwrap();
+        assert_eq!(single_text.matches("BEGIN:VEVENT").count(), 1);
+        assert!(single_text.contains("SUMMARY:Один"));
+
+        ch(&mut app, 'x');
+        ch(&mut app, 'a');
+        ctrl(&mut app, 'u');
+        let all = path.parent().unwrap().join("all.ics");
+        text(&mut app, all.to_str().unwrap());
+        press(&mut app, KeyCode::Enter);
+        let all_text = std::fs::read_to_string(&all).unwrap();
+        assert_eq!(all_text.matches("BEGIN:VEVENT").count(), 2);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

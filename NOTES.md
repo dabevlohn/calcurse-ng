@@ -14,3 +14,5 @@
 - M3: custom minimal RFC 5545 subset in `src/ics.rs`; VTODO skipped, TZID parsed as local time with a report line, Z converted to local.
 - M3: `rcal -x` without selector exports all; `--id` matches all-day apts ids, `--date` matches events occurring that day.
 - M3: `DESCRIPTION` is the note content (notes stored in `notes/<token>`); export reads and import writes it back.
+- M4: `-n/--next` ported as pure `next_appointment` (timed-only, >now, 24h window, minutes rounded up) with golden tests; verified against `/usr/bin/calcurse -n`.
+- M4: other non-interactive calcurse flags (query/format/filter/purge/grep/dump/status/daemon) were skipped as each exceeds the <30-line rule.

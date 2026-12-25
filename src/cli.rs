@@ -229,3 +229,41 @@ pub fn run_command(command: Command) -> Result<()> {
         Command::Sync => crate::caldav::run_cli_sync(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_cli_modes_and_rejects_conflicts() {
+        assert_eq!(parse_args(&args(&[])).unwrap(), Command::Tui);
+        assert_eq!(
+            parse_args(&args(&["-i", "in.ics"])).unwrap(),
+            Command::Import {
+                file: PathBuf::from("in.ics")
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["-x", "--id", "1", "2", "-o", "out.ics"])).unwrap(),
+            Command::Export {
+                select: ExportSelect::Ids(vec![1, 2]),
+                out: PathBuf::from("out.ics")
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["-x", "--date", "2026-12-24", "-o", "out.ics"])).unwrap(),
+            Command::Export {
+                select: ExportSelect::Dates(vec![chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap()]),
+                out: PathBuf::from("out.ics")
+            }
+        );
+        assert!(parse_args(&args(&["-x"])).is_err());
+        assert!(parse_args(&args(&["-x", "--all", "--date", "2026-12-24", "-o", "a"])).is_err());
+        assert!(parse_args(&args(&["-n", "--sync"])).is_err());
+        assert_eq!(parse_args(&args(&["-n"])).unwrap(), Command::Next);
+    }
+}

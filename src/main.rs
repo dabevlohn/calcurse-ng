@@ -146,7 +146,12 @@ fn run() -> Result<()> {
 }
 
 fn main() {
-    if let Err(err) = run() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = rcal::cli::parse_args(&args).and_then(|command| match command {
+        rcal::cli::Command::Tui => run(),
+        other => rcal::cli::run_command(other),
+    });
+    if let Err(err) = result {
         eprintln!("rcal: {err:#}");
         std::process::exit(1);
     }

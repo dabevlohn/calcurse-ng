@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{Datelike, Duration, NaiveDate, Timelike};
 use ratatui::Frame;
@@ -307,6 +307,16 @@ pub fn build_rows(
     selected_occ: Option<OccKey>,
     width: u16,
 ) -> Vec<DisplayRow> {
+    build_rows_marked(db, selected_day, selected_occ, width, &HashSet::new())
+}
+
+pub fn build_rows_marked(
+    db: &Db,
+    selected_day: NaiveDate,
+    selected_occ: Option<OccKey>,
+    width: u16,
+    marked: &HashSet<OccKey>,
+) -> Vec<DisplayRow> {
     let from = selected_day - Duration::days(WINDOW_DAYS);
     let to = selected_day + Duration::days(WINDOW_DAYS);
     let mut by_day: BTreeMap<NaiveDate, Vec<Occurrence>> = BTreeMap::new();
@@ -398,8 +408,14 @@ pub fn build_rows(
                     display_date: day,
                 };
                 let is_selected = selected_occ == Some(key);
+                let is_marked = marked.contains(&key);
                 let event = &db.events()[occurrence.event_index];
-                let marker = if is_selected { "›" } else { " " };
+                let marker = match (is_selected, is_marked) {
+                    (true, true) => "›✓",
+                    (true, false) => "› ",
+                    (false, true) => " ✓",
+                    (false, false) => "  ",
+                };
                 let content = format!("{} {}", marker, item_text(event, occurrence));
                 rows.push(make_row(
                     boxed_line(&content, width),
@@ -431,8 +447,14 @@ pub fn build_rows(
                     display_date: day,
                 };
                 let is_selected = selected_occ == Some(key);
+                let is_marked = marked.contains(&key);
                 let event = &db.events()[occurrence.event_index];
-                let marker = if is_selected { "›" } else { " " };
+                let marker = match (is_selected, is_marked) {
+                    (true, true) => "›✓",
+                    (true, false) => "› ",
+                    (false, true) => " ✓",
+                    (false, false) => "  ",
+                };
                 rows.push(make_row(
                     fit_left(
                         &format!(" {} {}", marker, item_text(event, occurrence)),
@@ -563,11 +585,12 @@ fn render_events(frame: &mut Frame, app: &App, layout: UiLayout) {
     if layout.list.width == 0 || layout.list.height == 0 {
         return;
     }
-    let rows = build_rows(
+    let rows = build_rows_marked(
         &app.db,
         app.selected_day,
         app.selected_occ,
         layout.list.width,
+        &app.marked,
     );
     let lines: Vec<Line> = rows
         .iter()
@@ -614,7 +637,7 @@ fn render_bottom(frame: &mut Frame, app: &App, area: Rect) {
                 tail_fit("q Выход Tab События a Добавить ^G Сегодня hjkl Ход", width)
             } else {
                 tail_fit(
-                    "q Выход Tab Календарь a Добавить e Изм. d Удал. n Заметка ↑↓ Выбор v Просмотр",
+                    "q Выход Tab Кал. a Доб. e Изм. d Удал. n Зам. v Вид Space Метка i Имп. x Эксп. ↑↓",
                     width,
                 )
             }

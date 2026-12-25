@@ -1,8 +1,13 @@
 pub mod app;
+pub mod caldav;
+pub mod cli;
 pub mod apts;
 pub mod db;
+pub mod ics;
 pub mod input;
+pub mod meta;
 pub mod model;
+pub mod next;
 pub mod notes;
 pub mod recurrence;
 pub mod ui;

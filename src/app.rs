@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
 use chrono::{Local, NaiveDate, NaiveDateTime};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -46,6 +49,17 @@ pub enum PromptKind {
     Move {
         index: usize,
     },
+    ImportPath,
+    ExportPath {
+        scope: ExportUiScope,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum ExportUiScope {
+    One(OccKey),
+    Marked(Vec<OccKey>),
+    All,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +82,9 @@ pub enum ChoiceAction {
         occurrence_date: NaiveDate,
     },
     DeleteAll(usize),
+    ExportOne,
+    ExportMarked,
+    ExportAll,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +129,7 @@ pub struct App {
     pub mode: Mode,
     pub screen: Rect,
     pub message: Option<String>,
+    pub marked: HashSet<OccKey>,
     pub quit: bool,
     pending_note: Option<PendingNote>,
 }
@@ -132,6 +150,7 @@ impl App {
             mode: Mode::Normal,
             screen: Rect::new(0, 0, 80, 24),
             message: None,
+            marked: HashSet::new(),
             quit: false,
             pending_note: None,
         };
@@ -147,11 +166,12 @@ impl App {
 
     fn list_rows(&self) -> (Vec<ui::DisplayRow>, usize) {
         let lay = ui::layout(self.screen);
-        let rows = ui::build_rows(
+        let rows = ui::build_rows_marked(
             &self.db,
             self.selected_day,
             self.selected_occ,
             lay.list.width,
+            &self.marked,
         );
         (rows, lay.list.height as usize)
     }
@@ -287,6 +307,28 @@ impl App {
                 }
                 return;
             }
+            KeyCode::Char(' ') if !ctrl => {
+                if self.focus == Focus::Events {
+                    if let Some(key) = self.selected_occ {
+                        if !self.marked.remove(&key) {
+                            self.marked.insert(key);
+                        }
+                    }
+                }
+                return;
+            }
+            KeyCode::Char('i') | KeyCode::Char('I') if !ctrl => {
+                self.start_prompt(
+                    PromptKind::ImportPath,
+                    "Импорт из ICS (путь к файлу):",
+                    String::new(),
+                );
+                return;
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') if !ctrl => {
+                self.begin_export();
+                return;
+            }
             _ => {}
         }
 
@@ -391,6 +433,21 @@ impl App {
             self.selected_occ = Some(key);
             self.ensure_visible();
         }
+    }
+
+    fn begin_export(&mut self) {
+        if self.db.events().is_empty() {
+            self.message = Some("Нет событий для экспорта".into());
+            return;
+        }
+        self.mode = Mode::Choice(ChoiceState {
+            message: "Экспорт в ICS: (1) одно, (m) отмеченные, (a) все?".into(),
+            options: vec![
+                ('1', ChoiceAction::ExportOne),
+                ('m', ChoiceAction::ExportMarked),
+                ('a', ChoiceAction::ExportAll),
+            ],
+        });
     }
 
     fn begin_add(&mut self) {
@@ -856,6 +913,61 @@ impl App {
                     Err(err) => self.fail_prompt(prompt, err.to_string()),
                 }
             }
+            PromptKind::ImportPath => {
+                if input.trim().is_empty() {
+                    self.mode = Mode::Normal;
+                    return;
+                }
+                let path = PathBuf::from(input.trim());
+                let text = match std::fs::read_to_string(&path) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        self.fail_prompt(prompt, format!("Не удалось прочитать {}: {err}", path.display()));
+                        return;
+                    }
+                };
+                match crate::ics::import_into_db(&mut self.db, &text) {
+                    Ok(summary) => {
+                        self.mode = Mode::Normal;
+                        self.marked.clear();
+                        self.selected_occ = None;
+                        self.message = Some(format!(
+                            "Импорт: {} ({} событий, {} пропущено)",
+                            path.display(),
+                            summary.apps + summary.events,
+                            summary.skipped
+                        ));
+                        self.refresh_after_mutation(None);
+                    }
+                    Err(err) => self.fail_prompt(prompt, err.to_string()),
+                }
+            }
+            PromptKind::ExportPath { scope } => {
+                if input.trim().is_empty() {
+                    self.mode = Mode::Normal;
+                    return;
+                }
+                let path = PathBuf::from(input.trim());
+                let indices = match scope {
+                    ExportUiScope::One(key) => vec![key.event_index],
+                    ExportUiScope::Marked(keys) => {
+                        let mut set = std::collections::BTreeSet::new();
+                        for key in keys {
+                            set.insert(key.event_index);
+                        }
+                        set.into_iter().collect()
+                    }
+                    ExportUiScope::All => (0..self.db.events().len()).collect(),
+                };
+                match crate::ics::export_to_file(&mut self.db, &indices, &path) {
+                    Ok(()) => {
+                        self.mode = Mode::Normal;
+                        self.message = Some(format!("Экспортировано событий: {}", indices.len()));
+                        self.refresh_after_mutation(None);
+                    }
+                    Err(err) => self.fail_prompt(prompt, err.to_string()),
+                }
+            }
             PromptKind::Move { index } => {
                 if input.trim().is_empty() {
                     self.mode = Mode::Normal;
@@ -982,6 +1094,42 @@ impl App {
                     "Enter start date [YYYY-MM-DD] and/or time ([hh:mm] or [hhmm]):",
                     initial,
                 )
+            }
+            ChoiceAction::ExportOne => {
+                if let Some(key) = self.selected_occ {
+                    self.start_prompt(
+                        PromptKind::ExportPath {
+                            scope: ExportUiScope::One(key),
+                        },
+                        "Экспорт в ICS (путь к файлу):",
+                        "event.ics".into(),
+                    );
+                } else {
+                    self.message = Some("Событие не выбрано".into());
+                }
+            }
+            ChoiceAction::ExportMarked => {
+                if self.marked.is_empty() {
+                    self.message = Some("Нет отмеченных событий (Space)".into());
+                } else {
+                    let keys: Vec<OccKey> = self.marked.iter().copied().collect();
+                    self.start_prompt(
+                        PromptKind::ExportPath {
+                            scope: ExportUiScope::Marked(keys),
+                        },
+                        "Экспорт отмеченных в ICS (путь к файлу):",
+                        "events.ics".into(),
+                    );
+                }
+            }
+            ChoiceAction::ExportAll => {
+                self.start_prompt(
+                    PromptKind::ExportPath {
+                        scope: ExportUiScope::All,
+                    },
+                    "Экспорт всех в ICS (путь к файлу):",
+                    "events.ics".into(),
+                );
             }
             ChoiceAction::DeleteOccurrence {
                 index,

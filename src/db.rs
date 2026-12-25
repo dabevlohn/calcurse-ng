@@ -30,7 +30,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 impl Db {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let events = match fs::read_to_string(&path) {
+        let mut events = match fs::read_to_string(&path) {
             Ok(text) => {
                 parse_apts(&text).with_context(|| format!("could not parse {}", path.display()))?
             }
@@ -39,6 +39,7 @@ impl Db {
                 return Err(err).with_context(|| format!("could not read {}", path.display()));
             }
         };
+        crate::meta::load(&path, &mut events)?;
         Ok(Self { path, events })
     }
 
@@ -101,7 +102,28 @@ impl Db {
         self.add(Event::all_day(date, id, summary))
     }
 
-    pub fn update(&mut self, index: usize, event: Event) -> Result<()> {
+    pub fn update(&mut self, index: usize, mut event: Event) -> Result<()> {
+        event.validate()?;
+        if index >= self.events.len() {
+            bail!("item index {index} is out of range");
+        }
+        let old = &self.events[index];
+        if event.uid.is_none() {
+            event.uid = old.uid.clone();
+        }
+        let changed = crate::meta::fingerprint(old) != crate::meta::fingerprint(&event);
+        if changed {
+            event.last_modified = Some(chrono::Utc::now());
+        } else if event.last_modified.is_none() {
+            event.last_modified = old.last_modified;
+        }
+        let mut candidate = self.events.clone();
+        candidate[index] = event;
+        self.commit(candidate)
+    }
+
+    /// Replace an event together with explicitly supplied metadata (used by sync).
+    pub fn replace_with_metadata(&mut self, index: usize, event: Event) -> Result<()> {
         event.validate()?;
         if index >= self.events.len() {
             bail!("item index {index} is out of range");
@@ -109,6 +131,44 @@ impl Db {
         let mut candidate = self.events.clone();
         candidate[index] = event;
         self.commit(candidate)
+    }
+
+    /// Ensure the selected events have stable UIDs and persist them.
+    pub fn ensure_uids(&mut self, indices: &[usize]) -> Result<()> {
+        let mut candidate = self.events.clone();
+        let mut changed = false;
+        for &index in indices {
+            let (base, existing) = {
+                let Some(event) = candidate.get(index) else {
+                    continue;
+                };
+                if event.uid.is_some() {
+                    continue;
+                }
+                let base = crate::meta::fingerprint(event);
+                let existing: Vec<String> = candidate
+                    .iter()
+                    .filter_map(|e| e.uid.clone())
+                    .collect();
+                (base, existing)
+            };
+            let mut n = 0u64;
+            let uid = loop {
+                let uid = format!("rcal-{}-{}@rcal", crate::ics::stable_hash(&base), n);
+                if !existing.contains(&uid) {
+                    break uid;
+                }
+                n += 1;
+            };
+            if let Some(event) = candidate.get_mut(index) {
+                event.uid = Some(uid);
+                changed = true;
+            }
+        }
+        if changed {
+            self.commit(candidate)?;
+        }
+        Ok(())
     }
 
     pub fn remove(&mut self, index: usize) -> Result<Event> {
@@ -130,6 +190,7 @@ impl Db {
 
     fn commit(&mut self, candidate: Vec<Event>) -> Result<()> {
         write_atomic(&self.path, &encode_apts(&candidate)?)?;
+        crate::meta::save(&self.path, &candidate)?;
         self.events = candidate;
         Ok(())
     }
@@ -206,7 +267,7 @@ impl Db {
     }
 }
 
-fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -288,7 +349,8 @@ mod tests {
         db.update(0, edited.clone()).unwrap();
         let reopened = Db::open(&path).unwrap();
         assert_eq!(reopened.events(), db.events());
-        assert_eq!(reopened.events()[0], edited);
+        assert_eq!(reopened.events()[0], db.events()[0]);
+        assert!(db.events()[0].last_modified.is_some());
 
         db.remove(0).unwrap();
         let reopened = Db::open(&path).unwrap();

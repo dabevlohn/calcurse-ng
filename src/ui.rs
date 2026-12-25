@@ -501,13 +501,13 @@ fn render_calendar(frame: &mut Frame, app: &App, layout: UiLayout) {
         },
     );
 
-    for weekday in 0..7 {
+    for (weekday, weekday_name) in WEEKDAYS.iter().enumerate() {
         let y = area.y + row_y(weekday);
         if y >= area.y + area.height {
             continue;
         }
         let mut spans = vec![Span::styled(
-            format!("{:<3}", WEEKDAYS[weekday]),
+            format!("{weekday_name:<3}"),
             base.add_modifier(Modifier::BOLD),
         )];
         for (week_idx, week_start) in geom.weeks.iter().enumerate() {
@@ -634,7 +634,10 @@ fn render_bottom(frame: &mut Frame, app: &App, area: Rect) {
             if let Some(message) = &app.message {
                 tail_fit(message, width)
             } else if app.focus == Focus::Calendar {
-                tail_fit("q Выход Tab События a Добавить ^G Сегодня hjkl Ход s Синх.", width)
+                tail_fit(
+                    "q Выход Tab События a Добавить ^G Сегодня hjkl Ход s Синх.",
+                    width,
+                )
             } else {
                 tail_fit(
                     "q Выход Tab Кал. a Доб. e Изм. d Удал. n Зам. v Вид Space Метка i Имп. x Эксп. s Синх. ↑↓",

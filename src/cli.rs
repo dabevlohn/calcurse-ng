@@ -39,9 +39,18 @@ pub const USAGE: &str = "Usage: rcal [OPTIONS]\n\
 
 fn parse_date_arg(value: &str) -> Result<chrono::NaiveDate> {
     let mut parts = value.split('-');
-    let y: i32 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("invalid date: {value}"))?;
-    let m: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("invalid date: {value}"))?;
-    let d: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("invalid date: {value}"))?;
+    let y: i32 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid date: {value}"))?;
+    let m: u32 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid date: {value}"))?;
+    let d: u32 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid date: {value}"))?;
     if parts.next().is_some() {
         bail!("invalid date: {value}");
     }
@@ -128,15 +137,10 @@ pub fn parse_args(args: &[String]) -> Result<Command> {
     if version {
         return Ok(Command::Version);
     }
-    let modes = [
-        import.is_some(),
-        export,
-        next_flag,
-        sync_flag,
-    ]
-    .into_iter()
-    .filter(|v| *v)
-    .count();
+    let modes = [import.is_some(), export, next_flag, sync_flag]
+        .into_iter()
+        .filter(|v| *v)
+        .count();
     if modes > 1 {
         bail!("options -i, -x, -n and --sync are mutually exclusive");
     }
@@ -223,7 +227,10 @@ pub fn run_command(command: Command) -> Result<()> {
         Command::Next => {
             let db = Db::open_default()?;
             let now = chrono::Local::now().naive_local();
-            print!("{}", next::format_next(now, next::next_appointment(&db, now)));
+            print!(
+                "{}",
+                next::format_next(now, next::next_appointment(&db, now))
+            );
             Ok(())
         }
         Command::Sync => crate::caldav::run_cli_sync(),
@@ -257,7 +264,9 @@ mod tests {
         assert_eq!(
             parse_args(&args(&["-x", "--date", "2026-12-24", "-o", "out.ics"])).unwrap(),
             Command::Export {
-                select: ExportSelect::Dates(vec![chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap()]),
+                select: ExportSelect::Dates(vec![
+                    chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap()
+                ]),
                 out: PathBuf::from("out.ics")
             }
         );

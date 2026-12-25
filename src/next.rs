@@ -91,8 +91,11 @@ mod tests {
     #[test]
     fn matches_calcurse_next_golden_rounding() {
         let (mut db, path) = temp_db("golden");
-        db.add(appt(dt(1912, 7, 10, 17, 47, 0), "Impersonating integer broils blame"))
-            .unwrap();
+        db.add(appt(
+            dt(1912, 7, 10, 17, 47, 0),
+            "Impersonating integer broils blame",
+        ))
+        .unwrap();
         let found = next_appointment(&db, dt(1912, 7, 10, 4, 10, 0));
         assert_eq!(
             format_next(dt(1912, 7, 10, 4, 10, 0), found),
@@ -114,8 +117,12 @@ mod tests {
     #[test]
     fn ignores_all_day_past_and_beyond_24_hours() {
         let (mut db, path) = temp_db("filters");
-        db.add(Event::all_day(NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(), 1, "All day"))
-            .unwrap();
+        db.add(Event::all_day(
+            NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            1,
+            "All day",
+        ))
+        .unwrap();
         db.add(appt(dt(2026, 12, 24, 8, 0, 0), "Past")).unwrap();
         db.add(appt(dt(2026, 12, 25, 10, 0, 1), "Too far")).unwrap();
         let now = dt(2026, 12, 24, 10, 0, 0);

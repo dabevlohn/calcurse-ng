@@ -154,17 +154,9 @@ fn encode_line(event: &Event) -> Result<String> {
                 s.push(' ');
             }
             if let Some(note) = &event.description {
-                // calcurse writes recurring notes after the mandatory space
-                // following '}', while plain notes directly follow the time.
-                if event.recurrence.is_none() {
-                    s.push('>');
-                    s.push_str(note);
-                    s.push(' ');
-                } else {
-                    s.push('>');
-                    s.push_str(note);
-                    s.push(' ');
-                }
+                s.push('>');
+                s.push_str(note);
+                s.push(' ');
             }
             s.push(if event.alarm { '!' } else { '|' });
             s.push_str(&event.summary);
@@ -408,9 +400,9 @@ fn parse_recurrence_content(content: &str) -> Result<(Recurrence, Vec<NaiveDate>
             idx += 1;
             continue;
         }
-        if token.starts_with('!') {
+        if let Some(exception) = token.strip_prefix('!') {
             saw_lists = true;
-            exceptions.push(parse_token_date(&token[1..])?);
+            exceptions.push(parse_token_date(exception)?);
             idx += 1;
             continue;
         }

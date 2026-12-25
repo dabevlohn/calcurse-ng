@@ -123,10 +123,7 @@ fn read_note(db: &Db, event: &Event) -> Option<Vec<u8>> {
 }
 
 fn fallback_key(event: &Event) -> String {
-    format!(
-        "{}|{}|{}",
-        event.start, event.duration_secs, event.summary
-    )
+    format!("{}|{}|{}", event.start, event.duration_secs, event.summary)
 }
 
 fn signature(event: &Event, note: Option<&[u8]>) -> String {
@@ -379,13 +376,7 @@ pub fn sync_with_remote(
             } else {
                 let out = ics::export_single(&local.event, local.note.as_deref())?;
                 let new_etag = remote.put(&st.href, &out, Some(etag.as_str()))?;
-                upsert_state(
-                    &mut entries,
-                    &st.href,
-                    &new_etag,
-                    &local.uid,
-                    &local.hash,
-                );
+                upsert_state(&mut entries, &st.href, &new_etag, &local.uid, &local.hash);
                 report.uploaded += 1;
             }
             continue;
@@ -417,9 +408,7 @@ pub fn sync_with_remote(
             if remote_item.signature == local.signature {
                 let remote_hash = remote_item.hash.clone();
                 if state_for_uid.as_ref().is_some_and(|st| {
-                    st.href == href
-                        && st.content_hash == local.hash
-                        && st.etag == remote_item.etag
+                    st.href == href && st.content_hash == local.hash && st.etag == remote_item.etag
                 }) {
                     report.unchanged += 1;
                     continue;
@@ -473,13 +462,7 @@ pub fn sync_with_remote(
                     // remote object, guarded by its current ETag.
                     let out = ics::export_single(&local.event, local.note.as_deref())?;
                     let new_etag = remote.put(&href, &out, Some(&remote_item.etag))?;
-                    upsert_state(
-                        &mut entries,
-                        &href,
-                        &new_etag,
-                        &local.uid,
-                        &local.hash,
-                    );
+                    upsert_state(&mut entries, &href, &new_etag, &local.uid, &local.hash);
                     report.uploaded += 1;
                 }
             }
@@ -549,9 +532,7 @@ fn state_entries(path: &Path) -> Result<Vec<StateEntry>> {
 
 pub fn sync_default(db: &mut Db) -> Result<SyncReport> {
     let cfg = crate::config::load_default()?;
-    let caldav = cfg
-        .caldav
-        .context("config file has no [caldav] section")?;
+    let caldav = cfg.caldav.context("config file has no [caldav] section")?;
     let password = caldav.password()?;
     let mut remote = HttpRemote::new(&caldav, &password)?;
     let state_file = state_path(db);
@@ -822,7 +803,9 @@ impl Remote for HttpRemote {
             ],
             Some(body),
         )?;
-        let text = resp.into_string().context("could not read PROPFIND response")?;
+        let text = resp
+            .into_string()
+            .context("could not read PROPFIND response")?;
         let mut out = Vec::new();
         for block in xml_elements(&text, "response") {
             let href = xml_elements(&block, "href").into_iter().next();
@@ -880,7 +863,11 @@ impl Remote for HttpRemote {
     }
 
     fn href_for_new(&self, uid: &str) -> String {
-        format!("{}{}.ics", self.collection_path, percent_encode_segment(uid))
+        format!(
+            "{}{}.ics",
+            self.collection_path,
+            percent_encode_segment(uid)
+        )
     }
 }
 
@@ -926,9 +913,7 @@ mod danger {
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.0
-                .signature_verification_algorithms
-                .supported_schemes()
+            self.0.signature_verification_algorithms.supported_schemes()
         }
     }
 }
@@ -1168,18 +1153,10 @@ mod tests {
         assert_eq!(r1.conflicts, 1);
         assert!(r1.uploaded >= 1);
         assert_eq!(db.events().len(), 2);
-        let summaries: HashSet<String> = db
-            .events()
-            .iter()
-            .map(|e| e.summary.clone())
-            .collect();
+        let summaries: HashSet<String> = db.events().iter().map(|e| e.summary.clone()).collect();
         assert!(summaries.contains("Remote newer"));
         assert!(summaries.contains("Local version"));
-        let uids: HashSet<String> = db
-            .events()
-            .iter()
-            .map(|e| e.uid.clone().unwrap())
-            .collect();
+        let uids: HashSet<String> = db.events().iter().map(|e| e.uid.clone().unwrap()).collect();
         assert_eq!(uids.len(), 2);
         assert_eq!(remote.objects.len(), 2);
 
@@ -1211,11 +1188,7 @@ mod tests {
         let r1 = sync_with_remote(&mut db, &mut remote, &state).unwrap();
         assert_eq!(r1.conflicts, 1);
         assert_eq!(db.events().len(), 2);
-        let summaries: HashSet<String> = db
-            .events()
-            .iter()
-            .map(|e| e.summary.clone())
-            .collect();
+        let summaries: HashSet<String> = db.events().iter().map(|e| e.summary.clone()).collect();
         assert!(summaries.contains("Local newer"));
         assert!(summaries.contains("Remote older"));
         assert_eq!(remote.objects.len(), 2);
@@ -1288,11 +1261,7 @@ mod tests {
         assert_eq!(r.downloaded, 1);
         assert_eq!(r.uploaded, 1);
         assert_eq!(db.events().len(), 2);
-        let summaries: HashSet<String> = db
-            .events()
-            .iter()
-            .map(|e| e.summary.clone())
-            .collect();
+        let summaries: HashSet<String> = db.events().iter().map(|e| e.summary.clone()).collect();
         assert!(summaries.contains("Remote branch"));
         assert!(summaries.contains("Local branch"));
         assert_eq!(remote.objects.len(), 2);
@@ -1547,9 +1516,7 @@ mod tests {
         );
         let obj = remote.get("/cal/a.ics").unwrap();
         assert_eq!(obj.ics, ics_body);
-        let etag = remote
-            .put("/cal/a.ics", ics_body, Some("etag-1"))
-            .unwrap();
+        let etag = remote.put("/cal/a.ics", ics_body, Some("etag-1")).unwrap();
         assert_eq!(etag, "etag-201");
         let err = remote.list().unwrap_err();
         assert!(err.to_string().contains("401"));
@@ -1567,7 +1534,11 @@ mod tests {
         assert!(requests[0].to_ascii_lowercase().contains("depth: 1"));
         assert!(requests[1].starts_with("GET /cal/a.ics HTTP/1.1"));
         assert!(requests[2].starts_with("PUT /cal/a.ics HTTP/1.1"));
-        assert!(requests[2].to_ascii_lowercase().contains("if-match: \"etag-1\""));
+        assert!(
+            requests[2]
+                .to_ascii_lowercase()
+                .contains("if-match: \"etag-1\"")
+        );
         assert!(requests[2].contains("BEGIN:VCALENDAR"));
         drop(requests);
         server.join.unwrap().join().unwrap();

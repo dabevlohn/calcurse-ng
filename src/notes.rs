@@ -116,10 +116,10 @@ pub fn save_note(notes_dir: &Path, token: &str, contents: &[u8]) -> io::Result<P
 
 fn editor_command() -> String {
     for name in ["EDITOR", "CALCURSE_EDITOR", "VISUAL"] {
-        if let Ok(value) = env::var(name) {
-            if !value.trim().is_empty() {
-                return value;
-            }
+        if let Ok(value) = env::var(name)
+            && !value.trim().is_empty()
+        {
+            return value;
         }
     }
     "vi".to_string()

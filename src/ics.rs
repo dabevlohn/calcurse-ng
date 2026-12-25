@@ -2,7 +2,10 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike,
+    Utc,
+};
 
 use crate::db::Db;
 use crate::model::{Event, Frequency, ItemKind, Recurrence, add_seconds, local_epoch};
@@ -67,11 +70,11 @@ fn logical_lines(input: &str) -> (usize, Vec<LogicalLine>) {
     let mut out: Vec<LogicalLine> = Vec::new();
     for (idx, raw) in physical.iter().enumerate() {
         let norm = raw.strip_suffix('\r').unwrap_or(raw);
-        if let Some(rest) = norm.strip_prefix([' ', '\t']) {
-            if let Some(last) = out.last_mut() {
-                last.text.push_str(rest);
-                continue;
-            }
+        if let Some(rest) = norm.strip_prefix([' ', '\t'])
+            && let Some(last) = out.last_mut()
+        {
+            last.text.push_str(rest);
+            continue;
         }
         out.push(LogicalLine {
             number: idx + 1,
@@ -111,7 +114,10 @@ fn param_value(params: &str, key: &str) -> Option<String> {
         };
         if k.trim().eq_ignore_ascii_case(key) {
             let v = v.trim();
-            let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
+            let v = v
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(v);
             return Some(v.to_string());
         }
     }
@@ -175,7 +181,13 @@ fn parse_datetime_value(value: &str) -> Result<(NaiveDateTime, bool)> {
         Some(core) => (core, true),
         None => (v, false),
     };
-    if core.len() != 15 || &core[8..9] != "T" || !core.bytes().enumerate().all(|(i, b)| i == 8 || b.is_ascii_digit()) {
+    if core.len() != 15
+        || &core[8..9] != "T"
+        || !core
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| i == 8 || b.is_ascii_digit())
+    {
         bail!("invalid DATE-TIME value");
     }
     let y: i32 = core[0..4].parse()?;
@@ -191,9 +203,7 @@ fn parse_datetime_value(value: &str) -> Result<(NaiveDateTime, bool)> {
 }
 
 fn utc_to_local(naive: NaiveDateTime) -> NaiveDateTime {
-    match Local.from_utc_datetime(&naive).naive_local() {
-        dt => dt,
-    }
+    Local.from_utc_datetime(&naive).naive_local()
 }
 
 fn parse_ics_datetime(value: &str, all_day: bool, utc: Option<bool>) -> Result<NaiveDateTime> {
@@ -246,7 +256,10 @@ fn parse_duration(value: &str) -> Result<i64> {
             _ => bail!("invalid duration unit"),
         };
         total = total
-            .checked_add(n.checked_mul(mult).ok_or_else(|| anyhow!("duration overflow"))?)
+            .checked_add(
+                n.checked_mul(mult)
+                    .ok_or_else(|| anyhow!("duration overflow"))?,
+            )
             .ok_or_else(|| anyhow!("duration overflow"))?;
         saw_any = true;
     }
@@ -265,11 +278,7 @@ fn encode_duration(secs: i64) -> String {
     format!("P{days}DT{hours}H{minutes}M{seconds}S")
 }
 
-fn parse_recurrence(
-    value: &str,
-    all_day: bool,
-    start: NaiveDateTime,
-) -> Result<Recurrence> {
+fn parse_recurrence(value: &str, all_day: bool, start: NaiveDateTime) -> Result<Recurrence> {
     let mut freq = None;
     let mut interval = 1u32;
     let mut until: Option<NaiveDate> = None;
@@ -333,7 +342,9 @@ fn parse_recurrence(
             }
             "BYMONTHDAY" => {
                 for item in v.split(',') {
-                    let d: i32 = item.parse().map_err(|_| anyhow!("invalid bymonthday list"))?;
+                    let d: i32 = item
+                        .parse()
+                        .map_err(|_| anyhow!("invalid bymonthday list"))?;
                     if d == 0 || !(-31..=31).contains(&d) {
                         bail!("invalid bymonthday list");
                     }
@@ -397,9 +408,7 @@ fn parse_recurrence(
             if seen == count {
                 break date;
             }
-            date = date
-                .succ_opt()
-                .ok_or_else(|| anyhow!("invalid count"))?;
+            date = date.succ_opt().ok_or_else(|| anyhow!("invalid count"))?;
             if date > anchor + Duration::days(366 * 400) {
                 bail!("invalid count");
             }
@@ -435,11 +444,7 @@ fn parse_block(block: &[LogicalLine]) -> Result<Vec<BlockLine>, (usize, String)>
     Ok(out)
 }
 
-fn parse_event_block(
-    block: &[LogicalLine],
-    parsed: &mut ParsedIcs,
-    item_line: usize,
-) {
+fn parse_event_block(block: &[LogicalLine], parsed: &mut ParsedIcs, item_line: usize) {
     let lines = match parse_block(block) {
         Ok(v) => v,
         Err((num, msg)) => {
@@ -484,7 +489,10 @@ fn parse_event_block(
                 Ok(s) => summary = Some(s),
                 Err(err) => {
                     parsed.skipped += 1;
-                    parsed.messages.push(format!("VEVENT [{}]: malformed summary line ({err}).", l.number));
+                    parsed.messages.push(format!(
+                        "VEVENT [{}]: malformed summary line ({err}).",
+                        l.number
+                    ));
                     return;
                 }
             },
@@ -492,14 +500,20 @@ fn parse_event_block(
                 Ok(s) => {
                     if description.is_some() {
                         parsed.skipped += 1;
-                        parsed.messages.push(format!("VEVENT [{}]: only one description allowed.", l.number));
+                        parsed.messages.push(format!(
+                            "VEVENT [{}]: only one description allowed.",
+                            l.number
+                        ));
                         return;
                     }
                     description = Some(s);
                 }
                 Err(err) => {
                     parsed.skipped += 1;
-                    parsed.messages.push(format!("VEVENT [{}]: malformed description ({err}).", l.number));
+                    parsed.messages.push(format!(
+                        "VEVENT [{}]: malformed description ({err}).",
+                        l.number
+                    ));
                     return;
                 }
             },
@@ -507,14 +521,19 @@ fn parse_event_block(
                 Ok(s) => {
                     if location.is_some() {
                         parsed.skipped += 1;
-                        parsed.messages.push(format!("VEVENT [{}]: only one location allowed.", l.number));
+                        parsed
+                            .messages
+                            .push(format!("VEVENT [{}]: only one location allowed.", l.number));
                         return;
                     }
                     location = Some(s);
                 }
                 Err(err) => {
                     parsed.skipped += 1;
-                    parsed.messages.push(format!("VEVENT [{}]: malformed location ({err}).", l.number));
+                    parsed.messages.push(format!(
+                        "VEVENT [{}]: malformed location ({err}).",
+                        l.number
+                    ));
                     return;
                 }
             },
@@ -522,7 +541,9 @@ fn parse_event_block(
                 Ok(s) => comments.push(s),
                 Err(err) => {
                     parsed.skipped += 1;
-                    parsed.messages.push(format!("VEVENT [{}]: malformed comment ({err}).", l.number));
+                    parsed
+                        .messages
+                        .push(format!("VEVENT [{}]: malformed comment ({err}).", l.number));
                     return;
                 }
             },
@@ -547,51 +568,64 @@ fn parse_event_block(
 
     let Some((_dline, dparams, dvalue)) = dtstart else {
         parsed.skipped += 1;
-        parsed.messages.push(format!("VEVENT [{item_line}]: item start date not defined."));
+        parsed.messages.push(format!(
+            "VEVENT [{item_line}]: item start date not defined."
+        ));
         return;
     };
     let all_day = param_value(&dparams, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE"))
         || (!dvalue.contains('T') && dvalue.trim().len() == 8);
     if let Some(tzid) = param_value(&dparams, "TZID") {
-        parsed
-            .messages
-            .push(format!("VEVENT [{item_line}]: unsupported TZID={tzid}, using local time."));
+        parsed.messages.push(format!(
+            "VEVENT [{item_line}]: unsupported TZID={tzid}, using local time."
+        ));
     }
     let start = match parse_ics_datetime(&dvalue, all_day, None) {
         Ok(v) => v,
         Err(_) => {
             parsed.skipped += 1;
-            parsed.messages.push(format!("VEVENT [{item_line}]: invalid or malformed event start time."));
+            parsed.messages.push(format!(
+                "VEVENT [{item_line}]: invalid or malformed event start time."
+            ));
             return;
         }
     };
 
     let mut end: Option<NaiveDateTime> = None;
     if let Some((line_no, params, value)) = dtend {
-        let end_type_matches = (param_value(&params, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE"))
+        let end_type_matches = (param_value(&params, "VALUE")
+            .is_some_and(|v| v.eq_ignore_ascii_case("DATE"))
             || (!value.contains('T') && value.trim().len() == 8))
             == all_day;
         if !end_type_matches {
-            parsed.messages.push(format!("VEVENT [{line_no}]: invalid end time value type, ignored."));
+            parsed.messages.push(format!(
+                "VEVENT [{line_no}]: invalid end time value type, ignored."
+            ));
         } else {
             match parse_ics_datetime(&value, all_day, None) {
                 Ok(v) => {
                     if v < start {
                         parsed.skipped += 1;
-                        parsed.messages.push(format!("VEVENT [{line_no}]: end must be later than start."));
+                        parsed
+                            .messages
+                            .push(format!("VEVENT [{line_no}]: end must be later than start."));
                         return;
                     }
                     end = Some(v);
                 }
                 Err(_) => {
-                    parsed.messages.push(format!("VEVENT [{line_no}]: malformed end time, ignored."));
+                    parsed
+                        .messages
+                        .push(format!("VEVENT [{line_no}]: malformed end time, ignored."));
                 }
             }
         }
     }
     if duration.is_some() && end.is_some() {
         parsed.skipped += 1;
-        parsed.messages.push(format!("VEVENT [{item_line}]: either end or duration."));
+        parsed
+            .messages
+            .push(format!("VEVENT [{item_line}]: either end or duration."));
         return;
     }
     let mut dur_secs: Option<i64> = None;
@@ -600,19 +634,25 @@ fn parse_event_block(
             Ok(secs) => {
                 if all_day && (secs == 0 || secs % 86400 != 0) {
                     parsed.skipped += 1;
-                    parsed.messages.push(format!("VEVENT [{line_no}]: invalid duration (must be days or weeks)."));
+                    parsed.messages.push(format!(
+                        "VEVENT [{line_no}]: invalid duration (must be days or weeks)."
+                    ));
                     return;
                 }
                 if !all_day && secs < 0 {
                     parsed.skipped += 1;
-                    parsed.messages.push(format!("VEVENT [{line_no}]: invalid duration."));
+                    parsed
+                        .messages
+                        .push(format!("VEVENT [{line_no}]: invalid duration."));
                     return;
                 }
                 dur_secs = Some(secs);
             }
             Err(_) => {
                 parsed.skipped += 1;
-                parsed.messages.push(format!("VEVENT [{line_no}]: invalid duration."));
+                parsed
+                    .messages
+                    .push(format!("VEVENT [{line_no}]: invalid duration."));
                 return;
             }
         }
@@ -636,9 +676,9 @@ fn parse_event_block(
     if !exdates.is_empty() {
         if recurrence.is_none() {
             parsed.skipped += 1;
-            parsed
-                .messages
-                .push(format!("VEVENT [{item_line}]: exception date, but no recurrence rule."));
+            parsed.messages.push(format!(
+                "VEVENT [{item_line}]: exception date, but no recurrence rule."
+            ));
             return;
         }
         for (line_no, _params, value) in exdates {
@@ -652,7 +692,9 @@ fn parse_event_block(
                         Ok(d) => d,
                         Err(_) => {
                             parsed.skipped += 1;
-                            parsed.messages.push(format!("VEVENT [{line_no}]: invalid exception."));
+                            parsed
+                                .messages
+                                .push(format!("VEVENT [{line_no}]: invalid exception."));
                             return;
                         }
                     }
@@ -661,7 +703,9 @@ fn parse_event_block(
                         Ok((naive, _)) => naive.date(),
                         Err(_) => {
                             parsed.skipped += 1;
-                            parsed.messages.push(format!("VEVENT [{line_no}]: invalid exception."));
+                            parsed
+                                .messages
+                                .push(format!("VEVENT [{line_no}]: invalid exception."));
                             return;
                         }
                     }
@@ -672,17 +716,21 @@ fn parse_event_block(
     }
 
     // rrule must match the start day.
-    if let Some(rule) = &recurrence {
-        if !rule.matches(start.date(), start.date()) {
-            parsed.skipped += 1;
-            parsed.messages.push(format!(
-                "VEVENT [{item_line}]: rrule does not match start day."
-            ));
-            return;
-        }
+    if let Some(rule) = &recurrence
+        && !rule.matches(start.date(), start.date())
+    {
+        parsed.skipped += 1;
+        parsed.messages.push(format!(
+            "VEVENT [{item_line}]: rrule does not match start day."
+        ));
+        return;
     }
 
-    let mut duration_secs = if all_day { 86400 } else { dur_secs.unwrap_or(0) };
+    let mut duration_secs = if all_day {
+        86400
+    } else {
+        dur_secs.unwrap_or(0)
+    };
     let mut extra_note = None;
     if all_day {
         if let Some(e) = end {
@@ -690,10 +738,10 @@ fn parse_event_block(
             if days > 1 {
                 extra_note = Some("Import: multi-day event changed to one-day event".to_string());
             }
-        } else if let Some(secs) = dur_secs {
-            if secs > 86400 {
-                extra_note = Some("Import: multi-day event changed to one-day event".to_string());
-            }
+        } else if let Some(secs) = dur_secs
+            && secs > 86400
+        {
+            extra_note = Some("Import: multi-day event changed to one-day event".to_string());
         }
         duration_secs = 86400;
     } else if let Some(e) = end {
@@ -712,15 +760,6 @@ fn parse_event_block(
     if let Some(desc) = description {
         note.push_str(&desc);
         has_note = true;
-    }
-    if location.is_some() || !comments.is_empty() || extra_note.is_some() {
-        if has_note || location.is_some() || !comments.is_empty() {
-            if location.is_some() || !comments.is_empty() || extra_note.is_some() {
-                if extra_note.is_some() || has_note {
-                    // calcurse separates DESCRIPTION from extra properties.
-                }
-            }
-        }
     }
     if location.is_some() || !comments.is_empty() || extra_note.is_some() {
         if has_note {
@@ -785,7 +824,9 @@ pub fn parse_ics(input: &str) -> Result<ParsedIcs> {
                 break;
             }
         }
-        if trimmed.eq_ignore_ascii_case("BEGIN:VEVENT") || trimmed.eq_ignore_ascii_case("BEGIN:VTODO") {
+        if trimmed.eq_ignore_ascii_case("BEGIN:VEVENT")
+            || trimmed.eq_ignore_ascii_case("BEGIN:VTODO")
+        {
             break;
         }
     }
@@ -812,9 +853,7 @@ pub fn parse_ics(input: &str) -> Result<ParsedIcs> {
                         text: t.to_string(),
                     });
                 } else if tu == "END:VALARM" {
-                    if alarm_depth > 0 {
-                        alarm_depth -= 1;
-                    }
+                    alarm_depth = alarm_depth.saturating_sub(1);
                     block.push(LogicalLine {
                         number: logical[j].number,
                         text: t.to_string(),
@@ -1039,11 +1078,7 @@ pub fn encode_event(event: &Event, note: Option<&[u8]>) -> Result<String> {
         if !event.exceptions.is_empty() {
             if event.is_all_day() {
                 out.push_str("EXDATE;VALUE=DATE:");
-                let vals: Vec<String> = event
-                    .exceptions
-                    .iter()
-                    .map(|d| fmt_ics_date(*d))
-                    .collect();
+                let vals: Vec<String> = event.exceptions.iter().map(|d| fmt_ics_date(*d)).collect();
                 out.push_str(&vals.join(","));
             } else {
                 out.push_str("EXDATE:");
@@ -1089,9 +1124,8 @@ pub fn export_events(db: &mut Db, indices: &[usize]) -> Result<String> {
     db.ensure_uids(indices)?;
     let notes_dir = notes::notes_dir(db.path());
     let ordered = export_order(db.events(), indices);
-    let mut out = String::from(
-        "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//calcurse//NONSGML rcal//EN\n",
-    );
+    let mut out =
+        String::from("BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//calcurse//NONSGML rcal//EN\n");
     for index in ordered {
         let event = &db.events()[index];
         let note = event
@@ -1114,7 +1148,8 @@ pub fn export_to_file(db: &mut Db, indices: &[usize], path: &Path) -> Result<()>
 }
 
 pub fn export_single(event: &Event, note: Option<&[u8]>) -> Result<String> {
-    let mut out = String::from("BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//calcurse//NONSGML rcal//EN\n");
+    let mut out =
+        String::from("BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//calcurse//NONSGML rcal//EN\n");
     out.push_str(&encode_event(event, note)?);
     out.push_str("END:VCALENDAR\n");
     Ok(out)
@@ -1166,7 +1201,13 @@ mod tests {
         assert_eq!(summary.skipped, 0);
         let event = &db.events()[0];
         assert_eq!(event.summary, "Calibrator's");
-        assert_eq!(event.start, NaiveDate::from_ymd_opt(1980, 1, 1).unwrap().and_hms_opt(0, 1, 0).unwrap());
+        assert_eq!(
+            event.start,
+            NaiveDate::from_ymd_opt(1980, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 1, 0)
+                .unwrap()
+        );
         assert_eq!(event.duration_secs, 86400 + 9 * 3600 + 17 * 60);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -1178,9 +1219,24 @@ mod tests {
         let summary = import_into_db(&mut db, input).unwrap();
         assert_eq!(summary.apps, 0);
         assert_eq!(summary.skipped, 4);
-        assert!(summary.messages.iter().any(|m| m.contains("invalid or malformed event start time")));
-        assert!(summary.messages.iter().any(|m| m.contains("item start date not defined")));
-        assert!(summary.messages.iter().any(|m| m.contains("rrule frequency not supported")));
+        assert!(
+            summary
+                .messages
+                .iter()
+                .any(|m| m.contains("invalid or malformed event start time"))
+        );
+        assert!(
+            summary
+                .messages
+                .iter()
+                .any(|m| m.contains("item start date not defined"))
+        );
+        assert!(
+            summary
+                .messages
+                .iter()
+                .any(|m| m.contains("rrule frequency not supported"))
+        );
         assert!(summary.messages.iter().any(|m| m.contains("malformed")));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -1199,7 +1255,10 @@ mod tests {
         assert_eq!(rule.by_month, vec![5]);
         assert_eq!(rule.by_week_day, vec![8, -12]);
         assert!(rule.until.is_some());
-        assert_eq!(item.event.exceptions, vec![NaiveDate::from_ymd_opt(2020, 5, 4).unwrap()]);
+        assert_eq!(
+            item.event.exceptions,
+            vec![NaiveDate::from_ymd_opt(2020, 5, 4).unwrap()]
+        );
     }
 
     #[test]
@@ -1295,7 +1354,12 @@ mod tests {
         let input = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nDTSTART:20150223T110000Z\nDURATION:PT1H\nSUMMARY:UTC\nEND:VEVENT\nBEGIN:VEVENT\nDTSTART;TZID=Europe/Berlin:20150223T110000\nDURATION:PT1H\nSUMMARY:Berlin\nEND:VEVENT\nEND:VCALENDAR\n";
         let parsed = parse_ics(input).unwrap();
         assert_eq!(parsed.events.len(), 2);
-        assert!(parsed.messages.iter().any(|m| m.contains("TZID=Europe/Berlin")));
+        assert!(
+            parsed
+                .messages
+                .iter()
+                .any(|m| m.contains("TZID=Europe/Berlin"))
+        );
         let _ = ItemKind::Timed;
     }
 }

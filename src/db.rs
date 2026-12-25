@@ -146,10 +146,8 @@ impl Db {
                     continue;
                 }
                 let base = crate::meta::fingerprint(event);
-                let existing: Vec<String> = candidate
-                    .iter()
-                    .filter_map(|e| e.uid.clone())
-                    .collect();
+                let existing: Vec<String> =
+                    candidate.iter().filter_map(|e| e.uid.clone()).collect();
                 (base, existing)
             };
             let mut n = 0u64;

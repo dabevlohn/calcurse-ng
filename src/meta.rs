@@ -108,7 +108,7 @@ pub fn save(apts_path: &Path, events: &[Event]) -> Result<()> {
         }
         return Ok(());
     }
-    let text = toml::to_string_pretty(&MetaFile { entries })
-        .context("could not encode metadata")?;
+    let text =
+        toml::to_string_pretty(&MetaFile { entries }).context("could not encode metadata")?;
     crate::db::write_atomic(&meta_path(apts_path), &text)
 }

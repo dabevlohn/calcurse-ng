@@ -21,3 +21,5 @@
 - M5: same-UID differing content is a conflict only if both sides changed since the last state; newer `LAST-MODIFIED` wins, the loser is saved with a new UID and pushed in the same pass.
 - M5: manual sync only; `rcal --sync` or `s`/`S` in the UI (autosave frees calcurse's save key), synchronous, transport = ureq+rustls with PROPFIND/GET/PUT and ETag preconditions.
 - M5: no REPORT request; PROPFIND Depth 1 returns href+getetag and only new/changed ETags are GET-ed.
+- M6: `cargo fmt`, `cargo clippy -q` and `cargo build --release` are clean; README is 37 lines.
+- M6: acceptance checked: all 12 calcurse `ical-*.ical` fixtures import/export/import/export identically, `rcal -n` matches `/usr/bin/calcurse -n`, and fake + mock-TCP syncs show zero work on a consecutive no-change pass.

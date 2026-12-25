@@ -189,15 +189,15 @@ impl Event {
         } else if self.duration_secs < 0 {
             bail!("negative duration");
         }
-        if let Some(note) = &self.description {
-            if note.is_empty() || note.chars().any(|c| c.is_whitespace() || c == '>') {
-                bail!("invalid note reference");
-            }
+        if let Some(note) = &self.description
+            && (note.is_empty() || note.chars().any(|c| c.is_whitespace() || c == '>'))
+        {
+            bail!("invalid note reference");
         }
-        if let Some(rule) = &self.recurrence {
-            if rule.interval == 0 {
-                bail!("recurrence interval must be positive");
-            }
+        if let Some(rule) = &self.recurrence
+            && rule.interval == 0
+        {
+            bail!("recurrence interval must be positive");
         }
         Ok(())
     }

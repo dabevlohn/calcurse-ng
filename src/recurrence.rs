@@ -4,10 +4,10 @@ use crate::model::Event;
 
 /// Start dates of occurrences that can intersect the inclusive date range.
 pub fn occurrence_dates(event: &Event, from: NaiveDate, to: NaiveDate) -> Vec<NaiveDate> {
-    if let Some(until) = event.until_date() {
-        if until < from {
-            return Vec::new();
-        }
+    if let Some(until) = event.until_date()
+        && until < from
+    {
+        return Vec::new();
     }
     let earliest = from - Duration::days(event.span_days());
     if event.recurrence.is_none() {

@@ -48,7 +48,11 @@ pub struct CaldavConfig {
 
 impl CaldavConfig {
     pub fn password(&self) -> Result<String> {
-        if let Some(cmd) = self.password_cmd.as_deref().filter(|c| !c.trim().is_empty()) {
+        if let Some(cmd) = self
+            .password_cmd
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+        {
             let output = Command::new("sh")
                 .arg("-c")
                 .arg(cmd)
@@ -57,7 +61,8 @@ impl CaldavConfig {
             if !output.status.success() {
                 bail!("password_cmd failed with status {}", output.status);
             }
-            let text = String::from_utf8(output.stdout).context("password_cmd output is not UTF-8")?;
+            let text =
+                String::from_utf8(output.stdout).context("password_cmd output is not UTF-8")?;
             let first = text.lines().next().unwrap_or("").trim_end_matches('\r');
             if first.is_empty() {
                 bail!("password_cmd returned an empty password");

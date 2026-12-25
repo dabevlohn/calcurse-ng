@@ -183,12 +183,11 @@ impl App {
             .filter(|r| r.day == self.selected_day && r.kind == RowKind::Item)
             .filter_map(|r| r.occurrence)
             .collect();
-        if keep_existing {
-            if let Some(current) = self.selected_occ {
-                if entries.contains(&current) {
-                    return;
-                }
-            }
+        if keep_existing
+            && let Some(current) = self.selected_occ
+            && entries.contains(&current)
+        {
+            return;
         }
         self.selected_occ = entries.first().copied();
     }
@@ -308,12 +307,11 @@ impl App {
                 return;
             }
             KeyCode::Char(' ') if !ctrl => {
-                if self.focus == Focus::Events {
-                    if let Some(key) = self.selected_occ {
-                        if !self.marked.remove(&key) {
-                            self.marked.insert(key);
-                        }
-                    }
+                if self.focus == Focus::Events
+                    && let Some(key) = self.selected_occ
+                    && !self.marked.remove(&key)
+                {
+                    self.marked.insert(key);
                 }
                 return;
             }
@@ -855,17 +853,17 @@ impl App {
                         return;
                     }
                 };
-                if let Some(rule) = &event.recurrence {
-                    if !rule.matches(event.start.date(), new_start.date()) {
-                        self.fail_prompt(
-                            prompt,
-                            format!(
-                                "Repetition must begin on start day ({}); any change discarded.",
-                                crate::ui::format_date_public(new_start.date())
-                            ),
-                        );
-                        return;
-                    }
+                if let Some(rule) = &event.recurrence
+                    && !rule.matches(event.start.date(), new_start.date())
+                {
+                    self.fail_prompt(
+                        prompt,
+                        format!(
+                            "Repetition must begin on start day ({}); any change discarded.",
+                            crate::ui::format_date_public(new_start.date())
+                        ),
+                    );
+                    return;
                 }
                 let old_end = event.end_on_start();
                 if new_start > old_end {
@@ -939,7 +937,10 @@ impl App {
                 let text = match std::fs::read_to_string(&path) {
                     Ok(text) => text,
                     Err(err) => {
-                        self.fail_prompt(prompt, format!("Не удалось прочитать {}: {err}", path.display()));
+                        self.fail_prompt(
+                            prompt,
+                            format!("Не удалось прочитать {}: {err}", path.display()),
+                        );
                         return;
                     }
                 };
@@ -1001,17 +1002,17 @@ impl App {
                         return;
                     }
                 };
-                if let Some(rule) = &event.recurrence {
-                    if !rule.matches(event.start.date(), new_start.date()) {
-                        self.fail_prompt(
-                            prompt,
-                            format!(
-                                "Repetition must begin on start day ({}); any change discarded.",
-                                crate::ui::format_date_public(new_start.date())
-                            ),
-                        );
-                        return;
-                    }
+                if let Some(rule) = &event.recurrence
+                    && !rule.matches(event.start.date(), new_start.date())
+                {
+                    self.fail_prompt(
+                        prompt,
+                        format!(
+                            "Repetition must begin on start day ({}); any change discarded.",
+                            crate::ui::format_date_public(new_start.date())
+                        ),
+                    );
+                    return;
                 }
                 event.start = new_start;
                 match self.db.update(index, event) {
@@ -1800,7 +1801,10 @@ mod tests {
             app.screen.width - 23,
             &app.marked,
         );
-        assert!(rows.iter().any(|r| r.text.contains("✓") && r.text.contains("Второй")));
+        assert!(
+            rows.iter()
+                .any(|r| r.text.contains("✓") && r.text.contains("Второй"))
+        );
 
         ch(&mut app, 'x');
         assert!(app.mode.is_choice());

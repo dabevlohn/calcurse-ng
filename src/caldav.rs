@@ -201,7 +201,7 @@ impl SyncLog {
 
     pub fn emit(&self, args: fmt::Arguments<'_>) {
         if let Some(sink) = &self.sink {
-            sink(&args.to_string());
+            sink(&crate::ui::sanitize_line(&args.to_string()));
         }
     }
 }
@@ -876,7 +876,12 @@ pub fn sync_default_logged(db: &mut Db, log: SyncLog) -> Result<SyncReport> {
     log.emit(format_args!("loading configuration"));
     let cfg = crate::config::load_default()?;
     let caldav = cfg.caldav.context("config file has no [caldav] section")?;
-    log.emit(format_args!("CalDAV URL: {}", caldav.url));
+    log.emit(format_args!("CalDAV URL: {}", redact_url(&caldav.url)));
+    if !caldav.verify_tls {
+        log.emit(format_args!(
+            "WARNING: TLS certificate verification is disabled (verify_tls = false)"
+        ));
+    }
     let password = caldav.password()?;
     log.emit(format_args!(
         "credentials resolved for username={:?}",
@@ -911,16 +916,77 @@ pub struct HttpRemote {
     log: SyncLog,
 }
 
-fn split_url(url: &str) -> Result<(String, String)> {
+fn is_absolute_http(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+fn url_origin_parts(url: &str) -> Option<(String, &str)> {
+    let pos = url.find("://")?;
+    let scheme = url[..pos].to_ascii_lowercase();
+    let rest = &url[pos + 3..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() {
+        return None;
+    }
+    Some((scheme, authority))
+}
+
+fn http_origin(url: &str) -> Result<(String, &str)> {
     let Some(pos) = url.find("://") else {
-        bail!("invalid CalDAV url: {url}");
+        bail!("invalid CalDAV url: missing scheme");
     };
-    let after_scheme = pos + 3;
-    let rest = &url[after_scheme..];
-    let origin = match rest.find('/') {
-        Some(slash) => format!("{}{}", &url[..after_scheme], &rest[..slash]),
-        None => url.trim_end_matches('/').to_string(),
-    };
+    let scheme = url[..pos].to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        bail!("unsupported CalDAV url scheme {scheme:?}; use http or https");
+    }
+    let rest = &url[pos + 3..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() {
+        bail!("invalid CalDAV url: missing host");
+    }
+    if authority.contains('@') {
+        bail!("invalid CalDAV url: userinfo is not supported; use username/password settings");
+    }
+    let origin = format!("{scheme}://{}", authority.to_ascii_lowercase());
+    Ok((origin, rest))
+}
+
+fn redact_url(url: &str) -> String {
+    let cut = url.find(['?', '#']).unwrap_or(url.len());
+    let without_query = &url[..cut];
+    let mut redacted = without_query.to_string();
+    if let Some(scheme_end) = without_query.find("://") {
+        let rest = &without_query[scheme_end + 3..];
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            redacted = format!(
+                "{}://<redacted>@{}",
+                &without_query[..scheme_end],
+                &rest[at + 1..]
+            );
+        }
+    }
+    if cut != url.len() {
+        redacted.push_str("?<redacted>");
+    }
+    redacted
+}
+
+fn split_url(url: &str) -> Result<(String, String)> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("invalid CalDAV url: whitespace or control characters are not allowed");
+    }
+    let (origin, rest) = http_origin(url)?;
+    if rest.contains(['?', '#']) {
+        bail!("invalid CalDAV url: query and fragment are not supported");
+    }
     let path = match rest.find('/') {
         Some(slash) => rest[slash..].to_string(),
         None => "/".to_string(),
@@ -1110,13 +1176,22 @@ impl HttpRemote {
         self
     }
 
-    fn resolve(&self, href: &str) -> String {
-        if href.starts_with("http://") || href.starts_with("https://") {
-            href.to_string()
+    fn resolve(&self, href: &str) -> Result<String> {
+        if is_absolute_http(href) {
+            let Some((scheme, authority)) = url_origin_parts(href) else {
+                bail!("invalid CalDAV href");
+            };
+            let Some((origin_scheme, origin_authority)) = url_origin_parts(&self.origin) else {
+                bail!("invalid configured CalDAV origin");
+            };
+            if scheme != origin_scheme || !authority.eq_ignore_ascii_case(origin_authority) {
+                bail!("refusing CalDAV href on a different origin");
+            }
+            Ok(href.to_string())
         } else if href.starts_with('/') {
-            format!("{}{}", self.origin, href)
+            Ok(format!("{}{}", self.origin, href))
         } else {
-            format!("{}{}{}", self.origin, self.collection_path, href)
+            Ok(format!("{}{}{}", self.origin, self.collection_path, href))
         }
     }
 
@@ -1127,7 +1202,8 @@ impl HttpRemote {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Result<ureq::Response> {
-        let url = self.resolve(href);
+        let url = self.resolve(href)?;
+        let display_url = redact_url(&url);
         let header_summary = headers
             .iter()
             .map(|(k, v)| format!("{k}: {v}"))
@@ -1135,11 +1211,11 @@ impl HttpRemote {
             .join(", ");
         match body {
             Some(body) => self.log.emit(format_args!(
-                "HTTP request: {method} {url} ({} byte(s); headers: [{header_summary}])",
+                "HTTP request: {method} {display_url} ({} byte(s); headers: [{header_summary}])",
                 body.len()
             )),
             None => self.log.emit(format_args!(
-                "HTTP request: {method} {url} (headers: [{header_summary}])"
+                "HTTP request: {method} {display_url} (headers: [{header_summary}])"
             )),
         }
         let mut req = self
@@ -1176,14 +1252,14 @@ impl HttpRemote {
                     format!(" ({})", details.join(", "))
                 };
                 self.log.emit(format_args!(
-                    "HTTP response: {method} {url} -> {status} {status_text}{suffix}"
+                    "HTTP response: {method} {display_url} -> {status} {status_text}{suffix}"
                 ));
                 Ok(resp)
             }
             Err(ureq::Error::Status(code, resp)) => {
                 let status_text = resp.status_text().to_string();
                 self.log.emit(format_args!(
-                    "HTTP response: {method} {url} -> {code} {status_text}"
+                    "HTTP response: {method} {display_url} -> {code} {status_text}"
                 ));
                 let body = resp.into_string().unwrap_or_default();
                 let first = body.lines().next().unwrap_or("");
@@ -1194,14 +1270,15 @@ impl HttpRemote {
                     _ => "",
                 };
                 bail!(
-                    "CalDAV server replied HTTP {code} {status_text}{hint} for {method} {url}: {first}"
+                    "CalDAV server replied HTTP {code} {status_text}{hint} for {method} {display_url}: {first}"
                 )
             }
             Err(ureq::Error::Transport(transport)) => {
+                let transport = redact_url(&transport.to_string());
                 self.log.emit(format_args!(
-                    "HTTP transport error: {method} {url}: {transport}"
+                    "HTTP transport error: {method} {display_url}: {transport}"
                 ));
-                bail!("CalDAV connection error for {method} {url}: {transport}")
+                bail!("CalDAV connection error for {method} {display_url}: {transport}")
             }
         }
     }
@@ -1293,7 +1370,7 @@ impl Remote for HttpRemote {
             .header("etag")
             .map(|v| v.trim().trim_matches('"').to_string())
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| anyhow!("CalDAV response for {href} has no ETag"))?;
+            .ok_or_else(|| anyhow!("CalDAV response for {} has no ETag", redact_url(href)))?;
         let ics = resp.into_string().context("could not read GET response")?;
         Ok(RemoteObject {
             href: href.to_string(),
@@ -1320,7 +1397,8 @@ impl Remote for HttpRemote {
             return Ok(etag);
         }
         self.log.emit(format_args!(
-            "PUT {href} returned no ETag; refreshing collection listing"
+            "PUT {} returned no ETag; refreshing collection listing",
+            redact_url(href)
         ));
         let metas = self.list()?;
         let target = normalize_href(href);
@@ -1328,7 +1406,7 @@ impl Remote for HttpRemote {
             .into_iter()
             .find(|m| m.href == target)
             .map(|m| m.etag)
-            .ok_or_else(|| anyhow!("server did not return ETag for PUT {href}"))
+            .ok_or_else(|| anyhow!("server did not return ETag for PUT {}", redact_url(href)))
     }
 
     fn href_for_new(&self, uid: &str) -> String {
@@ -2102,6 +2180,83 @@ mod tests {
                 .any(|l| l.contains("saved remote event locally with uid=http-remote-uid"))
         );
         assert!(lines.iter().any(|l| l.contains("completed: uploaded: 0")));
+    }
+
+    #[test]
+    fn url_and_href_validation_blocks_unsafe_targets() {
+        assert!(split_url("ftp://host/cal/").is_err());
+        assert!(split_url("https://user:pass@host/cal/").is_err());
+        assert!(split_url("https://host/cal/?token=x").is_err());
+        assert!(split_url("https://host/cal /").is_err());
+        assert!(split_url("https://host/cal/\x1b").is_err());
+        assert_eq!(
+            split_url("https://host/cal").unwrap(),
+            ("https://host".to_string(), "/cal/".to_string())
+        );
+        assert_eq!(
+            split_url("HTTPS://Host/Cal").unwrap(),
+            ("https://host".to_string(), "/Cal/".to_string())
+        );
+        assert_eq!(
+            redact_url("https://user:pass@host/cal/?token=secret#frag"),
+            "https://<redacted>@host/cal/?<redacted>"
+        );
+        assert_eq!(
+            redact_url("https://host/cal/a.ics"),
+            "https://host/cal/a.ics"
+        );
+        let cfg = CaldavConfig {
+            url: "https://cal.example.com/dav/".into(),
+            username: "u".into(),
+            password: Some("p".into()),
+            password_cmd: None,
+            verify_tls: true,
+        };
+        let remote = HttpRemote::new(&cfg, "p").unwrap();
+        assert_eq!(
+            remote.resolve("/dav/a.ics").unwrap(),
+            "https://cal.example.com/dav/a.ics"
+        );
+        assert_eq!(
+            remote.resolve("a.ics").unwrap(),
+            "https://cal.example.com/dav/a.ics"
+        );
+        assert_eq!(
+            remote.resolve("https://cal.example.com/dav/a.ics").unwrap(),
+            "https://cal.example.com/dav/a.ics"
+        );
+        assert_eq!(
+            remote
+                .resolve("HTTPS://CAL.EXAMPLE.COM/dav/a.ics?token=1")
+                .unwrap(),
+            "HTTPS://CAL.EXAMPLE.COM/dav/a.ics?token=1"
+        );
+        assert!(remote.resolve("https://attacker.example/a.ics").is_err());
+        assert!(
+            remote
+                .resolve("https://cal.example.com.evil/a.ics")
+                .is_err()
+        );
+        assert!(remote.resolve("http://cal.example.com/dav/a.ics").is_err());
+        assert!(
+            remote
+                .resolve("https://u:p@cal.example.com/dav/a.ics")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sync_log_sanitizes_control_characters_from_server_data() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink_lines = lines.clone();
+        let log = SyncLog::custom(move |line| sink_lines.lock().unwrap().push(line.to_string()));
+        log.emit(format_args!("remote\x1b[31m\nline\r\x07"));
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains('\x1b'));
+        assert!(!lines[0].contains('\n'));
+        assert!(!lines[0].contains('\r'));
+        assert!(!lines[0].contains('\x07'));
     }
 
     #[test]

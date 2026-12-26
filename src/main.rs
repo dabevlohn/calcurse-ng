@@ -166,7 +166,7 @@ fn main() {
         other => rcal::cli::run_command(other),
     });
     if let Err(err) = result {
-        eprintln!("rcal: {err:#}");
+        eprintln!("rcal: {}", rcal::ui::sanitize_line(&format!("{err:#}")));
         std::process::exit(1);
     }
 }

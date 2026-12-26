@@ -1,9 +1,10 @@
 use std::env;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{Event, ItemKind};
 
@@ -49,13 +50,44 @@ impl Drop for PendingNote {
     }
 }
 
-fn temp_note_path() -> PathBuf {
-    let name = format!(
-        "rcal-note-{}-{}.tmp",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
-    env::temp_dir().join(name)
+fn create_private_temp(dir: &Path, label: &str, contents: &[u8]) -> io::Result<PathBuf> {
+    for _ in 0..32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let name = format!(
+            ".{}-{}-{}-{}.tmp",
+            label,
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+            nanos
+        );
+        let path = dir.join(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(contents) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(err);
+                }
+                return Ok(path);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create temporary note file",
+    ))
 }
 
 pub fn prepare_note_edit(
@@ -81,8 +113,7 @@ pub fn prepare_note_edit(
         }
         None => Vec::new(),
     };
-    let edit_path = temp_note_path();
-    fs::write(&edit_path, contents)?;
+    let edit_path = create_private_temp(&env::temp_dir(), "rcal-note", &contents)?;
     Ok(PendingNote {
         event_index,
         token: token.to_string(),
@@ -99,14 +130,8 @@ pub fn save_note(notes_dir: &Path, token: &str, contents: &[u8]) -> io::Result<P
         ));
     }
     fs::create_dir_all(notes_dir)?;
+    let tmp = create_private_temp(notes_dir, token, contents)?;
     let target = notes_dir.join(token);
-    let tmp = notes_dir.join(format!(
-        ".{}.{}.{}.tmp",
-        token,
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::write(&tmp, contents)?;
     if let Err(err) = fs::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
@@ -209,6 +234,34 @@ mod tests {
         assert!(!safe_token(".."));
         let dir = temp_dir("unsafe");
         assert!(save_note(&dir.join("notes"), "../escape", b"x").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_note_files_are_private() {
+        let dir = temp_dir("private");
+        let notes = dir.join("notes");
+        let pending = prepare_note_edit(&notes, None, "1", 0).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&pending.edit_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let saved = save_note(&notes, "1", b"note").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&saved).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let edit_path = pending.edit_path.clone();
+        drop(pending);
+        assert!(!edit_path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

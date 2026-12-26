@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,13 +38,28 @@ fn default_verify_tls() -> bool {
     true
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CaldavConfig {
     pub url: String,
     pub username: String,
     pub password: Option<String>,
     pub password_cmd: Option<String>,
     pub verify_tls: bool,
+}
+
+impl fmt::Debug for CaldavConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CaldavConfig")
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field(
+                "password_cmd",
+                &self.password_cmd.as_ref().map(|_| "<redacted>"),
+            )
+            .field("verify_tls", &self.verify_tls)
+            .finish()
+    }
 }
 
 impl CaldavConfig {
@@ -228,5 +244,20 @@ mod tests {
         fs::write(&path, "").unwrap();
         assert!(load_from(&path).unwrap().caldav.is_none());
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn caldav_config_debug_redacts_secrets() {
+        let cfg = CaldavConfig {
+            url: "https://example.org/dav/".into(),
+            username: "u".into(),
+            password: Some("s3cr3t".into()),
+            password_cmd: Some("pass show caldav".into()),
+            verify_tls: true,
+        };
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("s3cr3t"));
+        assert!(!debug.contains("pass show caldav"));
+        assert!(debug.contains("<redacted>"));
     }
 }

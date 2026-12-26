@@ -47,6 +47,7 @@ pub fn format_next(now: NaiveDateTime, found: Option<(NaiveDateTime, String)>) -
     let minutes = (seconds + 59) / 60;
     let hours = minutes / 60;
     let mins = minutes % 60;
+    let summary = crate::ui::sanitize_line(&summary);
     format!("next appointment:\n   [{hours:02}:{mins:02}] {summary}\n")
 }
 
@@ -170,5 +171,14 @@ mod tests {
         assert_eq!(summary, "Sooner");
         let _ = ItemKind::Timed;
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn format_next_sanitizes_terminal_control_characters() {
+        let now = dt(2026, 12, 24, 10, 0, 0);
+        let when = dt(2026, 12, 24, 11, 0, 0);
+        let out = format_next(now, Some((when, "bad\x1b[31m\nnext".into())));
+        assert!(!out.contains('\x1b'));
+        assert_eq!(out.lines().count(), 2);
     }
 }

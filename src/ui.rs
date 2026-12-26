@@ -247,6 +247,27 @@ pub fn format_date_public(date: NaiveDate) -> String {
     format_date_ru(date)
 }
 
+/// Replace terminal control characters (except newlines and tabs) so
+/// untrusted text cannot emit escape sequences to the terminal.
+pub fn sanitize_terminal(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Single-line variant: replace every control character, including newlines.
+pub fn sanitize_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 fn format_date_short(date: NaiveDate) -> String {
     format!("{:02}.{:02}", date.day(), date.month())
 }
@@ -947,6 +968,15 @@ mod tests {
             "weekday labels must stay brighter than week numbers"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn terminal_sanitizers_strip_control_characters() {
+        assert_eq!(
+            sanitize_terminal("ok\x1b[31m\n\ttext\x07"),
+            "ok [31m\n\ttext "
+        );
+        assert_eq!(sanitize_line("ok\r\n\x1b"), "ok   ");
     }
 
     #[test]

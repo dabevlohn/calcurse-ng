@@ -182,7 +182,7 @@ fn parse_datetime_value(value: &str) -> Result<(NaiveDateTime, bool)> {
         None => (v, false),
     };
     if core.len() != 15
-        || &core[8..9] != "T"
+        || core.as_bytes().get(8) != Some(&b'T')
         || !core
             .bytes()
             .enumerate()
@@ -364,7 +364,12 @@ fn parse_recurrence(value: &str, all_day: bool, start: NaiveDateTime) -> Result<
                     } else {
                         (1, item)
                     };
-                    let split = rest.len().saturating_sub(2);
+                    let split = rest
+                        .char_indices()
+                        .rev()
+                        .nth(1)
+                        .map(|(idx, _)| idx)
+                        .ok_or_else(|| anyhow!("invalid byday list"))?;
                     let (ord_s, wd_s) = rest.split_at(split);
                     let order: i32 = if ord_s.is_empty() {
                         0
@@ -640,6 +645,16 @@ fn parse_event_block(block: &[LogicalLine], parsed: &mut ParsedIcs, item_line: u
                     return;
                 }
                 if !all_day && secs < 0 {
+                    parsed.skipped += 1;
+                    parsed
+                        .messages
+                        .push(format!("VEVENT [{line_no}]: invalid duration."));
+                    return;
+                }
+                let fits = chrono::Duration::try_seconds(secs)
+                    .and_then(|delta| start.checked_add_signed(delta))
+                    .is_some();
+                if !fits {
                     parsed.skipped += 1;
                     parsed
                         .messages
@@ -1361,5 +1376,37 @@ mod tests {
                 .any(|m| m.contains("TZID=Europe/Berlin"))
         );
         let _ = ItemKind::Timed;
+    }
+
+    #[test]
+    fn malformed_unicode_datetime_and_byday_are_rejected_without_panic() {
+        let bad_dt = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nDTSTART:12345678é12345\nDURATION:PT1H\nSUMMARY:bad\nEND:VEVENT\nEND:VCALENDAR\n";
+        let parsed = parse_ics(bad_dt).unwrap();
+        assert!(parsed.events.is_empty());
+        assert_eq!(parsed.skipped, 1);
+        let bad_byday = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nRRULE:FREQ=WEEKLY;BYDAY=éa\nSUMMARY:bad\nEND:VEVENT\nEND:VCALENDAR\n";
+        let parsed = parse_ics(bad_byday).unwrap();
+        assert!(parsed.events.is_empty());
+        assert_eq!(parsed.skipped, 1);
+    }
+
+    #[test]
+    fn absurd_duration_is_rejected_and_add_seconds_is_overflow_safe() {
+        let input = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nDTSTART:20260101T090000\nDURATION:PT999999999999H\nSUMMARY:huge\nEND:VEVENT\nEND:VCALENDAR\n";
+        let parsed = parse_ics(input).unwrap();
+        assert!(parsed.events.is_empty());
+        assert_eq!(parsed.skipped, 1);
+        assert!(
+            parsed
+                .messages
+                .iter()
+                .any(|m| m.contains("invalid duration"))
+        );
+        let base = NaiveDate::from_ymd_opt(2026, 1, 1)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
+        let after = crate::model::add_seconds(base, i64::MAX);
+        assert!(after >= base);
     }
 }

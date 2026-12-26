@@ -293,9 +293,14 @@ pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     ));
 
     let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
             .open(&temp_path)
             .with_context(|| format!("could not create temporary file {}", temp_path.display()))?;
         file.write_all(contents.as_bytes())
@@ -364,6 +369,19 @@ mod tests {
         let reopened = Db::open(&path).unwrap();
         assert_eq!(reopened.events().len(), 1);
         assert_eq!(reopened.events()[0].summary, "Two");
+    }
+
+    #[test]
+    fn write_atomic_creates_private_data_files() {
+        let path = temp_path("private-data");
+        write_atomic(&path, "data").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "data");
     }
 
     #[test]

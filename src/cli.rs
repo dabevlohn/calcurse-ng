@@ -216,7 +216,7 @@ pub fn run_command(command: Command) -> Result<()> {
                 .map_err(|err| anyhow::anyhow!("could not read {}: {err}", file.display()))?;
             let mut db = Db::open_default()?;
             let summary = ics::import_into_db(&mut db, &text)?;
-            print!("{}", summary.report());
+            print!("{}", crate::ui::sanitize_terminal(&summary.report()));
             Ok(())
         }
         Command::Export { select, out } => {

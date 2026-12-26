@@ -62,13 +62,19 @@ pub fn duration_between(start: NaiveDateTime, end: NaiveDateTime) -> i64 {
 }
 
 pub fn add_seconds(start: NaiveDateTime, seconds: i64) -> NaiveDateTime {
-    let Some(epoch) = local_epoch(start) else {
-        return start + Duration::seconds(seconds);
+    let Some(delta) = Duration::try_seconds(seconds) else {
+        return start;
     };
-    match Local.timestamp_opt((epoch + Duration::seconds(seconds)).timestamp(), 0) {
+    let Some(epoch) = local_epoch(start) else {
+        return start.checked_add_signed(delta).unwrap_or(start);
+    };
+    let Some(target) = epoch.checked_add_signed(delta) else {
+        return start.checked_add_signed(delta).unwrap_or(start);
+    };
+    match Local.timestamp_opt(target.timestamp(), 0) {
         chrono::LocalResult::Single(dt) => dt.naive_local(),
         chrono::LocalResult::Ambiguous(a, b) => a.naive_local().min(b.naive_local()),
-        chrono::LocalResult::None => start + Duration::seconds(seconds),
+        chrono::LocalResult::None => start.checked_add_signed(delta).unwrap_or(start),
     }
 }
 

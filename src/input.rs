@@ -169,11 +169,11 @@ pub fn parse_duration(input: &str) -> Option<i64> {
         if m >= 60 {
             return None;
         }
-        return Some(h * 3600 + m * 60);
+        return h.checked_mul(3600)?.checked_add(m.checked_mul(60)?);
     }
     if s.chars().all(|c| c.is_ascii_digit()) {
         let minutes: i64 = s.parse().ok()?;
-        return Some(minutes * 60);
+        return minutes.checked_mul(60);
     }
     let mut total = 0i64;
     let mut number = String::new();
@@ -231,7 +231,10 @@ pub fn shift_year(date: NaiveDate, delta: i32) -> NaiveDate {
 }
 
 pub fn days_shift(date: NaiveDate, days: i64) -> NaiveDate {
-    date + Duration::days(days)
+    let Some(delta) = Duration::try_days(days) else {
+        return date;
+    };
+    date.checked_add_signed(delta).unwrap_or(date)
 }
 
 #[cfg(test)]
@@ -317,5 +320,13 @@ mod tests {
         assert_eq!(shift_month(d(2024, 1, 31), 1), d(2024, 2, 29));
         assert_eq!(shift_month(d(2025, 1, 31), 1), d(2025, 2, 28));
         assert_eq!(shift_year(d(2024, 2, 29), 1), d(2025, 2, 28));
+    }
+
+    #[test]
+    fn rejects_overflowing_duration_and_date_shift() {
+        assert_eq!(parse_duration("9223372036854775807h"), None);
+        assert_eq!(parse_duration("9223372036854775807"), None);
+        assert_eq!(days_shift(NaiveDate::MAX, 1), NaiveDate::MAX);
+        assert_eq!(days_shift(NaiveDate::MIN, -1), NaiveDate::MIN);
     }
 }

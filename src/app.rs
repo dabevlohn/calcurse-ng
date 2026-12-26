@@ -131,7 +131,14 @@ pub struct App {
     pub message: Option<String>,
     pub marked: HashSet<OccKey>,
     pub quit: bool,
+    pub note_text: String,
+    pub note_scroll: usize,
+    pub note_selection: Option<ui::NoteSelection>,
+    note_event: Option<OccKey>,
+    note_token: Option<String>,
+    note_dragging: bool,
     pending_note: Option<PendingNote>,
+    pending_clipboard: Option<String>,
     sync_requested: bool,
 }
 
@@ -153,7 +160,14 @@ impl App {
             message: None,
             marked: HashSet::new(),
             quit: false,
+            note_text: String::new(),
+            note_scroll: 0,
+            note_selection: None,
+            note_event: None,
+            note_token: None,
+            note_dragging: false,
             pending_note: None,
+            pending_clipboard: None,
             sync_requested: false,
         };
         app.sync_selection(false);
@@ -164,6 +178,11 @@ impl App {
     pub fn set_screen(&mut self, width: u16, height: u16) {
         self.screen = Rect::new(0, 0, width, height);
         self.ensure_visible();
+        if ui::layout(self.screen).note.width == 0 {
+            self.note_scroll = 0;
+            self.note_selection = None;
+            self.note_dragging = false;
+        }
     }
 
     fn list_rows(&self) -> (Vec<ui::DisplayRow>, usize) {
@@ -178,6 +197,27 @@ impl App {
         (rows, lay.list.height as usize)
     }
 
+    fn sync_note_cache(&mut self) {
+        let event = self.selected_occ;
+        let token = event
+            .and_then(|key| self.db.event(key.event_index))
+            .and_then(|event| event.description.as_deref())
+            .filter(|token| notes::safe_token(token))
+            .map(str::to_string);
+        if self.note_event == event && self.note_token == token {
+            return;
+        }
+        self.note_event = event;
+        self.note_token = token;
+        self.note_text = event
+            .and_then(|key| self.db.event(key.event_index))
+            .map(|event| load_event_note(&self.db, event))
+            .unwrap_or_default();
+        self.note_scroll = 0;
+        self.note_selection = None;
+        self.note_dragging = false;
+    }
+
     fn sync_selection(&mut self, keep_existing: bool) {
         let (rows, _) = self.list_rows();
         let entries: Vec<OccKey> = rows
@@ -185,13 +225,14 @@ impl App {
             .filter(|r| r.day == self.selected_day && r.kind == RowKind::Item)
             .filter_map(|r| r.occurrence)
             .collect();
-        if keep_existing
-            && let Some(current) = self.selected_occ
-            && entries.contains(&current)
-        {
-            return;
+        let keep = keep_existing
+            && self
+                .selected_occ
+                .is_some_and(|current| entries.contains(&current));
+        if !keep {
+            self.selected_occ = entries.first().copied();
         }
-        self.selected_occ = entries.first().copied();
+        self.sync_note_cache();
     }
 
     fn ensure_visible(&mut self) {
@@ -247,6 +288,8 @@ impl App {
         if preferred.is_some() {
             self.selected_occ = preferred;
         }
+        self.note_event = None;
+        self.note_token = None;
         self.sync_selection(true);
         self.ensure_visible();
     }
@@ -258,12 +301,21 @@ impl App {
         if self.mode.is_normal() {
             self.message = None;
         }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+            && self.note_selection.is_some()
+        {
+            self.copy_note_selection();
+            return;
+        }
         match &self.mode {
             Mode::Normal => self.handle_normal_key(key),
             Mode::Prompt(_) => self.handle_prompt_key(key),
             Mode::Choice(_) => self.handle_choice_key(key),
             Mode::View(_) => self.handle_view_key(key),
         }
+        self.sync_note_cache();
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent) {
@@ -550,16 +602,7 @@ impl App {
         let Some(event) = self.db.event(key.event_index) else {
             return;
         };
-        let note = event
-            .description
-            .as_deref()
-            .filter(|token| notes::safe_token(token))
-            .and_then(|token| {
-                let path = notes::notes_dir(self.db.path()).join(token);
-                std::fs::read(path).ok()
-            })
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default();
+        let note = load_event_note(&self.db, event);
         self.mode = Mode::View(ViewState {
             title: event.summary.clone(),
             note,
@@ -629,6 +672,27 @@ impl App {
             }
             Err(err) => self.message = Some(err.to_string()),
         }
+    }
+
+    fn copy_note_selection(&mut self) {
+        let Some(selection) = self.note_selection else {
+            return;
+        };
+        let text = selection.text(&self.note_text);
+        if !text.is_empty() {
+            self.pending_clipboard = Some(text.to_string());
+        }
+    }
+
+    pub fn take_clipboard_copy(&mut self) -> Option<String> {
+        self.pending_clipboard.take()
+    }
+
+    pub fn finish_clipboard_copy(&mut self, result: Result<(), String>) {
+        self.message = Some(match result {
+            Ok(()) => "Заметка скопирована в буфер обмена".into(),
+            Err(err) => err,
+        });
     }
 
     fn start_prompt(&mut self, kind: PromptKind, message: &str, initial: String) {
@@ -1184,9 +1248,28 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        self.handle_mouse_event(mouse);
+        self.sync_note_cache();
+    }
+
+    fn handle_mouse_event(&mut self, mouse: MouseEvent) {
         let lay = ui::layout(self.screen);
         match mouse.kind {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                if lay.note.width > 0 && contains(lay.note, mouse.column, mouse.row) {
+                    let inner = ui::note_inner(lay.note);
+                    if inner.width > 0 && inner.height > 0 {
+                        let wrapped = ui::wrap_note(&self.note_text, inner.width as usize);
+                        let max_scroll = wrapped.lines.len().saturating_sub(inner.height as usize);
+                        let current = self.note_scroll.min(max_scroll);
+                        self.note_scroll = if mouse.kind == MouseEventKind::ScrollDown {
+                            (current + 3).min(max_scroll)
+                        } else {
+                            current.saturating_sub(3)
+                        };
+                    }
+                    return;
+                }
                 if contains(lay.list, mouse.column, mouse.row) {
                     let (rows, height) = self.list_rows();
                     if height == 0 {
@@ -1200,8 +1283,62 @@ impl App {
                     }
                 }
             }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if !self.note_dragging || lay.note.width == 0 {
+                    return;
+                }
+                let inner = ui::note_inner(lay.note);
+                if inner.width == 0 || inner.height == 0 {
+                    return;
+                }
+                let wrapped = ui::wrap_note(&self.note_text, inner.width as usize);
+                let max_scroll = wrapped.lines.len().saturating_sub(inner.height as usize);
+                let scroll = self.note_scroll.min(max_scroll);
+                let row = if mouse.row < inner.y {
+                    scroll
+                } else {
+                    scroll.saturating_add((mouse.row - inner.y) as usize)
+                };
+                let row = row.min(wrapped.lines.len().saturating_sub(1));
+                let col = mouse.column.saturating_sub(inner.x) as usize;
+                if let Some(anchor) = ui::note_anchor_at(&wrapped, row, col)
+                    && let Some(selection) = self.note_selection.as_mut()
+                {
+                    selection.cursor = anchor;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.note_dragging {
+                    self.note_dragging = false;
+                    if let Some(selection) = self.note_selection
+                        && selection.anchor == selection.cursor
+                    {
+                        self.note_selection = None;
+                    }
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.message = None;
+                self.note_selection = None;
+                self.note_dragging = false;
+                if lay.note.width > 0 && contains(lay.note, mouse.column, mouse.row) {
+                    let inner = ui::note_inner(lay.note);
+                    if inner.width > 0
+                        && inner.height > 0
+                        && contains(inner, mouse.column, mouse.row)
+                    {
+                        let wrapped = ui::wrap_note(&self.note_text, inner.width as usize);
+                        let max_scroll = wrapped.lines.len().saturating_sub(inner.height as usize);
+                        let scroll = self.note_scroll.min(max_scroll);
+                        let row = scroll + (mouse.row - inner.y) as usize;
+                        let col = (mouse.column - inner.x) as usize;
+                        if let Some(anchor) = ui::note_anchor_at(&wrapped, row, col) {
+                            self.note_selection = Some(ui::NoteSelection::new(anchor));
+                            self.note_dragging = true;
+                        }
+                    }
+                    return;
+                }
                 if contains(lay.calendar_header, mouse.column, mouse.row) {
                     self.focus = Focus::Calendar;
                     return;
@@ -1249,6 +1386,19 @@ impl App {
             _ => {}
         }
     }
+}
+
+fn load_event_note(db: &Db, event: &Event) -> String {
+    event
+        .description
+        .as_deref()
+        .filter(|token| notes::safe_token(token))
+        .and_then(|token| {
+            let path = notes::notes_dir(db.path()).join(token);
+            std::fs::read(path).ok()
+        })
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
 }
 
 fn contains(rect: Rect, x: u16, y: u16) -> bool {
@@ -1876,6 +2026,127 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let all_text = std::fs::read_to_string(&all).unwrap();
         assert_eq!(all_text.matches("BEGIN:VEVENT").count(), 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn note_cell(app: &App, byte_offset: usize) -> (u16, u16) {
+        let lay = ui::layout(app.screen);
+        let inner = ui::note_inner(lay.note);
+        assert!(inner.width > 0 && inner.height > 0);
+        let wrapped = ui::wrap_note(&app.note_text, inner.width as usize);
+        for (row, line) in wrapped.lines.iter().enumerate() {
+            let mut col = 0u16;
+            for glyph in &line.glyphs {
+                if byte_offset >= glyph.source_start && byte_offset < glyph.source_end {
+                    return (inner.x + col, inner.y + row as u16);
+                }
+                col += glyph.width as u16;
+            }
+        }
+        panic!("byte offset {byte_offset} is not visible in the note panel");
+    }
+
+    fn mouse_event(kind: MouseEventKind, x: u16, y: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn note_mouse_selection_copies_exact_text_and_handles_ctrl_c_variants() {
+        let (mut app, path) = test_app("note-copy");
+        let mut event = Event::all_day(date(2026, 12, 24), 1, "Событие");
+        event.description = Some("1".into());
+        app.db.add(event).unwrap();
+        let notes = path.parent().unwrap().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let note = "Первая строка\nВторая строка";
+        std::fs::write(notes.join("1"), note).unwrap();
+        app.set_screen(80, 24);
+        app.set_selected_day(date(2026, 12, 24));
+        app.focus = Focus::Events;
+        assert_eq!(app.note_text, note);
+
+        let start_byte = note.find("Первая").unwrap();
+        let end_byte = note.find("Вторая").unwrap() + "Вторая".len();
+        let (sx, sy) = note_cell(&app, start_byte);
+        let (ex, ey) = note_cell(&app, end_byte - 1);
+        app.handle_mouse(mouse_event(MouseEventKind::Down(MouseButton::Left), sx, sy));
+        app.handle_mouse(mouse_event(MouseEventKind::Drag(MouseButton::Left), ex, ey));
+        app.handle_mouse(mouse_event(MouseEventKind::Up(MouseButton::Left), ex, ey));
+        assert!(app.note_selection.is_some());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.take_clipboard_copy().as_deref(),
+            Some("Первая строка\nВторая")
+        );
+        assert_eq!(app.take_clipboard_copy(), None);
+
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(
+            app.take_clipboard_copy().as_deref(),
+            Some("Первая строка\nВторая")
+        );
+
+        app.set_screen(71, 24);
+        assert!(app.note_selection.is_none());
+        assert_eq!(app.note_scroll, 0);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn note_click_without_drag_clears_selection_and_copy_is_noop() {
+        let (mut app, path) = test_app("note-click");
+        let mut event = Event::all_day(date(2026, 12, 24), 1, "Событие");
+        event.description = Some("1".into());
+        app.db.add(event).unwrap();
+        let notes = path.parent().unwrap().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("1"), "Текст заметки").unwrap();
+        app.set_screen(80, 24);
+        app.set_selected_day(date(2026, 12, 24));
+        let (x, y) = note_cell(&app, 0);
+        app.handle_mouse(mouse_event(MouseEventKind::Down(MouseButton::Left), x, y));
+        app.handle_mouse(mouse_event(MouseEventKind::Up(MouseButton::Left), x, y));
+        assert!(app.note_selection.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.take_clipboard_copy(), None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn note_wheel_scrolls_only_note_panel() {
+        let (mut app, path) = test_app("note-scroll");
+        let mut event = Event::all_day(date(2026, 12, 24), 1, "Событие");
+        event.description = Some("1".into());
+        app.db.add(event).unwrap();
+        let notes = path.parent().unwrap().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let long_note = (1..=40)
+            .map(|line| format!("Строка {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(notes.join("1"), long_note).unwrap();
+        app.set_screen(80, 12);
+        app.set_selected_day(date(2026, 12, 24));
+        let lay = ui::layout(app.screen);
+        let inner = ui::note_inner(lay.note);
+        let (x, y) = (inner.x, inner.y);
+        app.handle_mouse(mouse_event(MouseEventKind::ScrollDown, x, y));
+        app.handle_mouse(mouse_event(MouseEventKind::ScrollDown, x, y));
+        assert!(app.note_scroll > 0);
+        assert_eq!(app.scroll, 0);
+        let before = app.note_scroll;
+        app.handle_mouse(mouse_event(MouseEventKind::ScrollUp, x, y));
+        assert!(app.note_scroll < before);
+        assert_eq!(app.scroll, 0);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

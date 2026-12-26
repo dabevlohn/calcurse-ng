@@ -6,12 +6,14 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
-crossterm = { version = "0.29.0", default-features = false, features = ["events", "windows"] }
+crossterm = { version = "0.29.0", default-features = false, features = ["events", "osc52", "windows"] }
 dirs = "7.0.0"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
+unicode-segmentation = "1.14.0"
+unicode-width = "0.2.3"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [profile.release]

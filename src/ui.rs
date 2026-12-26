@@ -5,7 +5,9 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Focus, Mode, OccKey};
 use crate::db::{Db, Occurrence};
@@ -13,6 +15,9 @@ use crate::db::{Db, Occurrence};
 pub const MIN_WIDTH: u16 = 50;
 pub const MIN_HEIGHT: u16 = 12;
 const LEFT_WIDTH: u16 = 23;
+pub const MIN_WIDTH_WITH_NOTE: u16 = 72;
+const MIN_NOTE_WIDTH: u16 = 22;
+const MAX_NOTE_WIDTH: u16 = 40;
 const CALENDAR_HEIGHT: u16 = 10;
 const WINDOW_DAYS: i64 = 370;
 
@@ -48,6 +53,8 @@ pub struct UiLayout {
     pub calendar_header: Rect,
     pub right_header: Rect,
     pub list: Rect,
+    /// Note column; zero-sized when the terminal is too narrow.
+    pub note: Rect,
 }
 
 pub fn layout(area: Rect) -> UiLayout {
@@ -79,17 +86,29 @@ pub fn layout(area: Rect) -> UiLayout {
     };
     let right_x = main.x + left_width;
     let right_width = main.width.saturating_sub(left_width);
+    let (list_width, note_width) = if main.width >= MIN_WIDTH_WITH_NOTE {
+        let note_width = (right_width / 3).clamp(MIN_NOTE_WIDTH, MAX_NOTE_WIDTH);
+        (right_width.saturating_sub(note_width), note_width)
+    } else {
+        (right_width, 0)
+    };
     let right_header = Rect {
         x: right_x,
         y: main.y,
-        width: right_width,
+        width: list_width,
         height: main.height.min(1),
     };
     let list = Rect {
         x: right_x,
         y: main.y + 1,
-        width: right_width,
+        width: list_width,
         height: main.height.saturating_sub(1),
+    };
+    let note = Rect {
+        x: right_x + list_width,
+        y: main.y,
+        width: note_width,
+        height: main.height,
     };
     UiLayout {
         main,
@@ -98,7 +117,261 @@ pub fn layout(area: Rect) -> UiLayout {
         calendar_header,
         right_header,
         list,
+        note,
     }
+}
+
+/// Inner text area of the note panel (inside its single-cell border).
+pub fn note_inner(area: Rect) -> Rect {
+    if area.width <= 2 || area.height <= 2 {
+        Rect::new(
+            area.x + area.width.min(1),
+            area.y + area.height.min(1),
+            0,
+            0,
+        )
+    } else {
+        Rect {
+            x: area.x + 1,
+            y: area.y + 1,
+            width: area.width - 2,
+            height: area.height - 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoteAnchor {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoteSelection {
+    pub anchor: NoteAnchor,
+    pub cursor: NoteAnchor,
+}
+
+impl NoteSelection {
+    pub fn new(anchor: NoteAnchor) -> Self {
+        Self {
+            anchor,
+            cursor: anchor,
+        }
+    }
+
+    /// Selected source byte range. Wrapped display newlines are not part of
+    /// the source, while explicit newlines between selected source lines are.
+    pub fn range(&self) -> (usize, usize) {
+        if self.anchor.start <= self.cursor.start {
+            (self.anchor.start, self.cursor.end.max(self.anchor.end))
+        } else {
+            (self.cursor.start, self.anchor.end.max(self.cursor.end))
+        }
+    }
+
+    pub fn text<'a>(&self, text: &'a str) -> &'a str {
+        let (start, end) = self.range();
+        if start >= end {
+            return "";
+        }
+        text.get(start..end).unwrap_or("")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NoteGlyph {
+    pub text: String,
+    pub width: usize,
+    pub source_start: usize,
+    pub source_end: usize,
+    pub whitespace: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct NoteLine {
+    pub glyphs: Vec<NoteGlyph>,
+    pub source_start: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct WrappedNote {
+    pub lines: Vec<NoteLine>,
+}
+
+fn recompute_break(line: &[NoteGlyph]) -> Option<(usize, usize)> {
+    let mut width = 0;
+    let mut last = None;
+    for (index, glyph) in line.iter().enumerate() {
+        width += glyph.width;
+        if glyph.whitespace {
+            last = Some((index + 1, width));
+        }
+    }
+    last
+}
+
+fn push_wrapped(
+    glyphs: Vec<NoteGlyph>,
+    logical_start: usize,
+    width: usize,
+    lines: &mut Vec<NoteLine>,
+) {
+    if glyphs.is_empty() {
+        lines.push(NoteLine {
+            glyphs: Vec::new(),
+            source_start: logical_start,
+        });
+        return;
+    }
+    let width = width.max(1);
+    let mut line: Vec<NoteGlyph> = Vec::new();
+    let mut line_width = 0usize;
+    let mut last_break: Option<(usize, usize)> = None;
+    for glyph in glyphs {
+        let glyph_width = glyph.width;
+        if glyph.whitespace && line_width + glyph_width > width && !line.is_empty() {
+            // Whitespace at a soft-wrap boundary is not shown at the start of
+            // the next line; copying still uses source byte ranges and keeps it.
+            continue;
+        }
+        while line_width + glyph_width > width && !line.is_empty() {
+            let (split_at, _) = last_break.take().unwrap_or((line.len(), line_width));
+            let rest = if split_at < line.len() {
+                line.split_off(split_at)
+            } else {
+                Vec::new()
+            };
+            let start = line
+                .first()
+                .map(|g| g.source_start)
+                .unwrap_or(logical_start);
+            lines.push(NoteLine {
+                glyphs: std::mem::take(&mut line),
+                source_start: start,
+            });
+            line = rest;
+            line_width = line.iter().map(|g| g.width).sum();
+            last_break = recompute_break(&line);
+        }
+        if glyph.whitespace {
+            last_break = Some((line.len() + 1, line_width + glyph_width));
+        }
+        line.push(glyph);
+        line_width += glyph_width;
+    }
+    let start = line
+        .first()
+        .map(|g| g.source_start)
+        .unwrap_or(logical_start);
+    lines.push(NoteLine {
+        glyphs: line,
+        source_start: start,
+    });
+}
+
+/// Wrap note text into display lines while retaining source byte ranges for
+/// mouse selection and exact copying.
+pub fn wrap_note(text: &str, width: usize) -> WrappedNote {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut logical: Vec<NoteGlyph> = Vec::new();
+    let mut logical_start = 0usize;
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        if grapheme == "\n" || grapheme == "\r\n" {
+            push_wrapped(
+                std::mem::take(&mut logical),
+                logical_start,
+                width,
+                &mut lines,
+            );
+            logical_start = offset + grapheme.len();
+            continue;
+        }
+        if grapheme == "\r" {
+            continue;
+        }
+        let (display, whitespace) = if grapheme == "\t" {
+            ("    ".to_string(), true)
+        } else if grapheme.chars().any(char::is_control) {
+            (" ".to_string(), false)
+        } else {
+            (
+                grapheme.to_string(),
+                grapheme.chars().all(char::is_whitespace),
+            )
+        };
+        let display_width = UnicodeWidthStr::width(display.as_str());
+        let source_start = offset;
+        let source_end = offset + grapheme.len();
+        if display_width == 0 {
+            if let Some(last) = logical.last_mut() {
+                last.text.push_str(&display);
+                last.source_end = source_end;
+            } else {
+                logical.push(NoteGlyph {
+                    text: display,
+                    width: 0,
+                    source_start,
+                    source_end,
+                    whitespace,
+                });
+            }
+            continue;
+        }
+        if grapheme == "\t" {
+            for _ in 0..4 {
+                logical.push(NoteGlyph {
+                    text: " ".to_string(),
+                    width: 1,
+                    source_start,
+                    source_end,
+                    whitespace: true,
+                });
+            }
+        } else {
+            logical.push(NoteGlyph {
+                text: display,
+                width: display_width,
+                source_start,
+                source_end,
+                whitespace,
+            });
+        }
+    }
+    push_wrapped(logical, logical_start, width, &mut lines);
+    WrappedNote { lines }
+}
+
+pub fn note_anchor_at(wrapped: &WrappedNote, row: usize, col: usize) -> Option<NoteAnchor> {
+    let line = wrapped.lines.get(row)?;
+    if line.glyphs.is_empty() {
+        return Some(NoteAnchor {
+            start: line.source_start,
+            end: line.source_start,
+        });
+    }
+    let mut x = 0usize;
+    let mut fallback = None;
+    for glyph in &line.glyphs {
+        if glyph.width == 0 {
+            continue;
+        }
+        fallback = Some(glyph);
+        if col < x + glyph.width {
+            return Some(NoteAnchor {
+                start: glyph.source_start,
+                end: glyph.source_end,
+            });
+        }
+        x += glyph.width;
+    }
+    fallback
+        .or_else(|| line.glyphs.last())
+        .map(|glyph| NoteAnchor {
+            start: glyph.source_start,
+            end: glyph.source_end,
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -730,8 +1003,84 @@ fn render_bottom(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(Span::styled(line, base))), area);
 }
 
-fn render_view(frame: &mut Frame, view: &crate::app::ViewState, area: Rect) {
+fn note_line(line: &NoteLine, base: Style, selection: Option<(usize, usize)>) -> Line<'static> {
+    let mut spans = Vec::with_capacity(line.glyphs.len());
+    for glyph in &line.glyphs {
+        let selected = selection.is_some_and(|(start, end)| {
+            start < end && glyph.source_start < end && glyph.source_end > start
+        });
+        let style = if selected {
+            base.add_modifier(Modifier::REVERSED)
+        } else {
+            base
+        };
+        spans.push(Span::styled(glyph.text.clone(), style));
+    }
+    Line::from(spans)
+}
+
+fn render_note_box(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    note: &str,
+    scroll: usize,
+    selection: Option<NoteSelection>,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let base = base_style();
+    let title = fit_left(title, area.width.saturating_sub(4) as usize);
+    let block = Block::bordered()
+        .border_type(BorderType::Plain)
+        .border_style(base.fg(PALE_GREEN))
+        .style(base)
+        .title(Span::styled(title, base.add_modifier(Modifier::BOLD)));
+    let inner = note_inner(area);
+    let lines: Vec<Line<'static>> = if inner.width > 0 && inner.height > 0 {
+        let wrapped = wrap_note(note, inner.width as usize);
+        let max_scroll = wrapped.lines.len().saturating_sub(inner.height as usize);
+        let scroll = scroll.min(max_scroll);
+        let range = selection.map(|selection| selection.range());
+        wrapped
+            .lines
+            .iter()
+            .skip(scroll)
+            .take(inner.height as usize)
+            .map(|line| note_line(line, base, range))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).style(base).block(block),
+        area,
+    );
+}
+
+fn render_note_panel(frame: &mut Frame, app: &App, layout: UiLayout) {
+    let area = layout.note;
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let title = app
+        .selected_occ
+        .and_then(|key| app.db.event(key.event_index))
+        .map(|event| event.summary.as_str())
+        .unwrap_or("Заметка");
+    frame.render_widget(Clear, area);
+    render_note_box(
+        frame,
+        area,
+        title,
+        &app.note_text,
+        app.note_scroll,
+        app.note_selection,
+    );
+}
+
+fn render_view(frame: &mut Frame, view: &crate::app::ViewState, area: Rect) {
     let width = (area.width.saturating_mul(3) / 4)
         .max(40)
         .min(area.width.saturating_sub(2));
@@ -745,19 +1094,7 @@ fn render_view(frame: &mut Frame, view: &crate::app::ViewState, area: Rect) {
         height,
     };
     frame.render_widget(Clear, popup);
-    let title = fit_left(&view.title, popup.width.saturating_sub(4) as usize);
-    let block = Block::bordered()
-        .border_type(BorderType::Plain)
-        .border_style(base.fg(PALE_GREEN))
-        .style(base)
-        .title(Span::styled(title, base.add_modifier(Modifier::BOLD)));
-    frame.render_widget(
-        Paragraph::new(view.note.clone())
-            .style(base)
-            .wrap(Wrap { trim: false })
-            .block(block),
-        popup,
-    );
+    render_note_box(frame, popup, &view.title, &view.note, 0, None);
 }
 
 pub fn render(frame: &mut Frame, app: &App) {
@@ -783,6 +1120,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     let layout = layout(area);
     render_calendar(frame, app, layout);
     render_events(frame, app, layout);
+    render_note_panel(frame, app, layout);
     render_bottom(frame, app, layout.hint);
     if let Mode::View(view) = &app.mode {
         render_view(frame, view, area);
@@ -954,7 +1292,7 @@ mod tests {
         assert_eq!(buffer[(plain_cell.x, plain_cell.y)].fg, Color::Gray);
 
         let week_y = lay.calendar.y + 9;
-        let week_cells: Vec<_> = (0..80)
+        let week_cells: Vec<_> = (lay.calendar.x..lay.calendar.x + lay.calendar.width)
             .filter_map(|x| {
                 let cell = &buffer[(x, week_y)];
                 (cell.symbol() != " ").then_some(cell)
@@ -966,6 +1304,115 @@ mod tests {
             buffer[(0, lay.calendar.y + 1)].fg,
             WEEK_NUMBER_COLOR,
             "weekday labels must stay brighter than week numbers"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn note_column_layout_hides_below_72_and_shows_at_72() {
+        let narrow = layout(Rect::new(0, 0, 71, 24));
+        assert_eq!(narrow.note.width, 0);
+        assert_eq!(narrow.right_header.x + narrow.right_header.width, 71);
+        assert_eq!(narrow.list.width, 71 - LEFT_WIDTH);
+
+        let threshold = layout(Rect::new(0, 0, 72, 24));
+        assert!(threshold.note.width >= MIN_NOTE_WIDTH);
+        assert_eq!(threshold.list.width + threshold.note.width, 72 - LEFT_WIDTH);
+        assert_eq!(threshold.note.x, threshold.list.x + threshold.list.width);
+        assert_eq!(threshold.note.x + threshold.note.width, 72);
+        assert_eq!(threshold.right_header.width, threshold.list.width);
+
+        let wide = layout(Rect::new(0, 0, 120, 30));
+        assert!(wide.note.width >= MIN_NOTE_WIDTH);
+        assert!(wide.note.width <= MAX_NOTE_WIDTH);
+        assert_eq!(wide.note.x + wide.note.width, 120);
+    }
+
+    #[test]
+    fn note_column_renders_selected_event_note_and_disappears_when_narrow() {
+        let (mut app, path) = test_app("note-column");
+        let mut first = crate::model::Event::all_day(date(2026, 12, 24), 1, "Альфа");
+        first.description = Some("1".into());
+        app.db.add(first).unwrap();
+        let mut second = crate::model::Event::all_day(date(2026, 12, 24), 2, "Бета");
+        second.description = Some("2".into());
+        app.db.add(second).unwrap();
+        let notes = path.parent().unwrap().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("1"), "Заметка первый").unwrap();
+        std::fs::write(notes.join("2"), "Заметка второй").unwrap();
+        app.set_screen(80, 24);
+        app.set_selected_day(date(2026, 12, 24));
+        app.focus = Focus::Events;
+
+        let wide = buffer_text(&render_to_buffer(&app, 80, 24));
+        assert!(wide.contains("Заметка первый"), "{wide}");
+        assert!(!wide.contains("Заметка второй"), "{wide}");
+
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let second_view = buffer_text(&render_to_buffer(&app, 80, 24));
+        assert!(second_view.contains("Заметка второй"), "{second_view}");
+        assert!(!second_view.contains("Заметка первый"), "{second_view}");
+
+        app.set_screen(71, 24);
+        let narrow = buffer_text(&render_to_buffer(&app, 71, 24));
+        assert!(!narrow.contains("Заметка второй"), "{narrow}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn note_wrap_and_selection_map_source_offsets_without_soft_newlines() {
+        let text = "1234567890 1234567890";
+        let wrapped = wrap_note(text, 10);
+        assert_eq!(wrapped.lines.len(), 2);
+        assert_eq!(wrapped.lines[0].glyphs.len(), 10);
+        let anchor = note_anchor_at(&wrapped, 0, 0).unwrap();
+        let cursor = note_anchor_at(&wrapped, 1, 9).unwrap();
+        let selection = NoteSelection { anchor, cursor };
+        assert_eq!(selection.text(text), text);
+
+        let multiline = "Первая строка\nВторая строка";
+        let wrapped = wrap_note(multiline, 40);
+        assert_eq!(wrapped.lines.len(), 2);
+        let anchor = note_anchor_at(&wrapped, 0, 0).unwrap();
+        let cursor = note_anchor_at(&wrapped, 1, 5).unwrap();
+        let selection = NoteSelection { anchor, cursor };
+        assert_eq!(selection.text(multiline), "Первая строка\nВторая");
+    }
+
+    #[test]
+    fn note_selection_is_highlighted_with_reversed_cells() {
+        let (mut app, path) = test_app("note-select-render");
+        let mut event = crate::model::Event::all_day(date(2026, 12, 24), 1, "Событие");
+        event.description = Some("1".into());
+        app.db.add(event).unwrap();
+        let notes = path.parent().unwrap().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("1"), "Выделенный текст").unwrap();
+        app.set_screen(80, 24);
+        app.set_selected_day(date(2026, 12, 24));
+        let lay = layout(Rect::new(0, 0, 80, 24));
+        let inner = note_inner(lay.note);
+        let wrapped = wrap_note(&app.note_text, inner.width as usize);
+        let start = note_anchor_at(&wrapped, 0, 0).unwrap();
+        let end = note_anchor_at(&wrapped, 0, 4).unwrap();
+        app.note_selection = Some(NoteSelection {
+            anchor: start,
+            cursor: end,
+        });
+        let buffer = render_to_buffer(&app, 80, 24);
+        let cell = &buffer[(inner.x, inner.y)];
+        assert!(
+            cell.modifier.contains(Modifier::REVERSED),
+            "selected note cell should be reversed"
+        );
+        let after = &buffer[(inner.x + 6, inner.y)];
+        assert!(
+            !after.modifier.contains(Modifier::REVERSED),
+            "non-selected note cell must keep normal style"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

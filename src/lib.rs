@@ -2,6 +2,7 @@ pub mod app;
 pub mod apts;
 pub mod caldav;
 pub mod cli;
+pub mod clipboard;
 pub mod config;
 pub mod db;
 pub mod ics;

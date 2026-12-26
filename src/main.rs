@@ -5,16 +5,35 @@ use crossterm::cursor;
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
+use ratatui::Terminal;
 
-use rcal::app::App;
-use rcal::caldav::{self, SyncLog};
-use rcal::db::Db;
-use rcal::{notes, ui};
+mod app;
+mod apts;
+mod caldav;
+mod cli;
+mod clipboard;
+mod config;
+mod db;
+mod ics;
+mod input;
+mod meta;
+mod model;
+mod next;
+mod notes;
+mod recurrence;
+mod ui;
+
+use app::App;
+use caldav as cd;
+use cli as cl;
+use clipboard as cb;
+use db::Db;
+use notes as nt;
+use ui as uui;
 
 struct TerminalSession {
     terminal: Terminal<CrosstermBackend<Stdout>>,
@@ -117,9 +136,15 @@ fn run() -> Result<()> {
     app.set_screen(size.width, size.height);
 
     loop {
+        if let Some(text) = app.take_clipboard_copy() {
+            let result = cb::copy_text(&text)
+                .map(|_| ())
+                .map_err(|err| format!("не удалось скопировать: {err}"));
+            app.finish_clipboard_copy(result);
+        }
         if app.take_sync_request() {
             let sync_result = match session.suspend() {
-                Ok(()) => caldav::sync_default_logged(&mut app.db, SyncLog::stderr())
+                Ok(()) => cd::sync_default_logged(&mut app.db, cd::SyncLog::stderr())
                     .map_err(|err| format!("{err:#}")),
                 Err(err) => Err(format!("не удалось приостановить интерфейс: {err}")),
             };
@@ -132,7 +157,7 @@ fn run() -> Result<()> {
         }
         if let Some(pending) = app.take_note_edit() {
             let editor_result = match session.suspend() {
-                Ok(()) => notes::run_editor(&pending.edit_path),
+                Ok(()) => nt::run_editor(&pending.edit_path),
                 Err(err) => Err(format!("не удалось приостановить интерфейс: {err}")),
             };
             let result = match session.resume() {
@@ -161,12 +186,12 @@ fn run() -> Result<()> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = rcal::cli::parse_args(&args).and_then(|command| match command {
-        rcal::cli::Command::Tui => run(),
-        other => rcal::cli::run_command(other),
+    let result = cl::parse_args(&args).and_then(|command| match command {
+        cl::Command::Tui => run(),
+        other => cl::run_command(other),
     });
     if let Err(err) = result {
-        eprintln!("rcal: {}", rcal::ui::sanitize_line(&format!("{err:#}")));
+        eprintln!("rcal: {}", uui::sanitize_line(&format!("{err:#}")));
         std::process::exit(1);
     }
 }

@@ -4,11 +4,11 @@ on:
   push:
     tags:
       - "v*"
-      - "calcurse-ng-v*"
+      - "rcal-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build, e.g. v0.1.0 or calcurse-ng-v0.1.0"
+        description: "Release tag to build, e.g. v0.1.0 or rcal-v0.1.0"
         required: true
         type: string
       draft:
@@ -42,10 +42,10 @@ jobs:
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
           tag="${RELEASE_TAG}"
           case "$tag" in
-            calcurse-ng-v*) tag_version="${tag#calcurse-ng-v}" ;;
+            rcal-v*) tag_version="${tag#rcal-v}" ;;
             v*) tag_version="${tag#v}" ;;
             *)
-              echo "::error::Unsupported release tag '$tag'; expected vX.Y.Z or calcurse-ng-vX.Y.Z"
+              echo "::error::Unsupported release tag '$tag'; expected vX.Y.Z or rcal-vX.Y.Z"
               exit 1
               ;;
           esac
@@ -53,18 +53,18 @@ jobs:
             echo "::error::Tag '$tag' does not match Cargo.toml version '$version'"
             exit 1
           fi
-          echo "Releasing calcurse-ng $version from tag $tag"
+          echo "Releasing rcal $version from tag $tag"
 
       - name: Format check
-        #working-directory: calcurse-ng
+        #working-directory: rcal
         run: cargo fmt --check
 
       - name: Test
-        #working-directory: calcurse-ng
+        #working-directory: rcal
         run: cargo test --all-targets
 
       - name: Clippy
-        #working-directory: calcurse-ng
+        #working-directory: rcal
         run: cargo clippy --all-targets -- -D warnings
 
   build:
@@ -103,7 +103,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends ${{ matrix.apt }}
 
       - name: Build
-        #working-directory: calcurse-ng
+        #working-directory: rcal
         shell: bash
         env:
           LINKER_VAR: ${{ matrix.linker_var }}
@@ -113,18 +113,18 @@ jobs:
           if [ -n "${LINKER_VAR:-}" ] && [ -n "${LINKER:-}" ]; then
             export "${LINKER_VAR}=${LINKER}"
           fi
-          cargo build --release --target "${{ matrix.target }}" --bin calcurse-ng
+          cargo build --release --target "${{ matrix.target }}" --bin rcal
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          stage="stage/calcurse-ng-${RELEASE_TAG}-${{ matrix.target }}"
+          stage="stage/rcal-${RELEASE_TAG}-${{ matrix.target }}"
           mkdir -p "$stage" dist
-          install -m 0755 "target/${{ matrix.target }}/release/calcurse-ng" "$stage/"
+          install -m 0755 "target/${{ matrix.target }}/release/rcal" "$stage/"
           cp README.md LICENSE "$stage/"
-          tar -C stage -czf "dist/calcurse-ng-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" "$(basename "$stage")"
+          tar -C stage -czf "dist/rcal-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" "$(basename "$stage")"
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -132,19 +132,19 @@ jobs:
         run: |
           $tag = $env:RELEASE_TAG
           $target = "${{ matrix.target }}"
-          $stage = "stage/calcurse-ng-$tag-$target"
+          $stage = "stage/rcal-$tag-$target"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/$target/release/calcurse-ng.exe" $stage
+          Copy-Item "target/$target/release/rcal.exe" $stage
           Copy-Item "README.md" $stage
           Copy-Item "LICENSE" $stage
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/calcurse-ng-$tag-$target.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/rcal-$tag-$target.zip"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: calcurse-ng-${{ matrix.target }}
-          path: dist/calcurse-ng-*-${{ matrix.target }}.${{ matrix.ext }}
+          name: rcal-${{ matrix.target }}
+          path: dist/rcal-*-${{ matrix.target }}.${{ matrix.ext }}
           if-no-files-found: error
 
   release:

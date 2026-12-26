@@ -12,6 +12,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 
 use rcal::app::App;
+use rcal::caldav::{self, SyncLog};
 use rcal::db::Db;
 use rcal::{notes, ui};
 
@@ -116,6 +117,19 @@ fn run() -> Result<()> {
     app.set_screen(size.width, size.height);
 
     loop {
+        if app.take_sync_request() {
+            let sync_result = match session.suspend() {
+                Ok(()) => caldav::sync_default_logged(&mut app.db, SyncLog::stderr())
+                    .map_err(|err| format!("{err:#}")),
+                Err(err) => Err(format!("не удалось приостановить интерфейс: {err}")),
+            };
+            let result = match session.resume() {
+                Ok(()) => sync_result,
+                Err(err) => Err(format!("не удалось вернуть терминал: {err}")),
+            };
+            app.finish_sync(result);
+            continue;
+        }
         if let Some(pending) = app.take_note_edit() {
             let editor_result = match session.suspend() {
                 Ok(()) => notes::run_editor(&pending.edit_path),

@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::CaldavConfig;
@@ -64,6 +66,40 @@ impl SyncReport {
             "uploaded: {}, downloaded: {}, conflicts: {}, unchanged: {}",
             self.uploaded, self.downloaded, self.conflicts, self.unchanged
         )
+    }
+}
+
+/// Optional live logger for sync progress. The CLI wires this to stderr;
+/// the TUI suspends its screen and also logs to the terminal.
+type LogSink = Rc<dyn Fn(&str)>;
+
+#[derive(Clone, Default)]
+pub struct SyncLog {
+    sink: Option<LogSink>,
+}
+
+impl SyncLog {
+    pub fn silent() -> Self {
+        Self::default()
+    }
+
+    pub fn stderr() -> Self {
+        Self::custom(|line| eprintln!("rcal sync: {line}"))
+    }
+
+    pub fn custom<F>(sink: F) -> Self
+    where
+        F: Fn(&str) + 'static,
+    {
+        Self {
+            sink: Some(Rc::new(sink)),
+        }
+    }
+
+    pub fn emit(&self, args: fmt::Arguments<'_>) {
+        if let Some(sink) = &self.sink {
+            sink(&args.to_string());
+        }
     }
 }
 
@@ -202,11 +238,19 @@ fn generate_uid(db: &Db, entries: &[StateEntry], seed: &str) -> String {
     }
 }
 
-fn parse_remote_datetime(value: &str) -> Option<DateTime<Utc>> {
-    // Remote LAST-MODIFIED is kept by ics::parse_ics; this helper exists for
-    // comparison defaults only.
-    let _ = value;
-    None
+fn event_label(event: &Event) -> String {
+    format!(
+        "uid={} summary={:?}",
+        event.uid.as_deref().unwrap_or("-"),
+        event.summary
+    )
+}
+
+fn modified_label(event: &Event) -> String {
+    event
+        .last_modified
+        .map(|t| t.to_rfc3339())
+        .unwrap_or_else(|| "-".to_string())
 }
 
 fn resolve_conflict(
@@ -216,15 +260,32 @@ fn resolve_conflict(
     local: &LocalInfo,
     remote_item: &RemoteParsed,
     report: &mut SyncReport,
+    log: &SyncLog,
 ) -> Result<()> {
-    let _ = parse_remote_datetime;
+    log.emit(format_args!(
+        "conflict for {} at {}: local LAST-MODIFIED={}, remote LAST-MODIFIED={}",
+        local.uid,
+        remote_item.href,
+        modified_label(&local.event),
+        modified_label(&remote_item.event)
+    ));
+    log.emit(format_args!("  local event: {}", event_label(&local.event)));
+    log.emit(format_args!(
+        "  remote event: {}",
+        event_label(&remote_item.event)
+    ));
     let local_wins = local.event.last_modified >= remote_item.event.last_modified;
     report.conflicts += 1;
     if local_wins {
+        log.emit(format_args!("  winner: local; pushing it to remote"));
         let win_ics = ics::export_single(&local.event, local.note.as_deref())?;
         let etag = remote.put(&remote_item.href, &win_ics, Some(&remote_item.etag))?;
         upsert_state(entries, &remote_item.href, &etag, &local.uid, &local.hash);
         report.uploaded += 1;
+        log.emit(format_args!(
+            "  uploaded winner to {}: new ETag={etag}",
+            remote_item.href
+        ));
 
         let new_uid = generate_uid(
             db,
@@ -248,7 +309,13 @@ fn resolve_conflict(
         let new_etag = remote.put(&new_href, &out, None)?;
         upsert_state(entries, &new_href, &new_etag, &new_uid, &remote_item.hash);
         report.uploaded += 1;
+        log.emit(format_args!(
+            "  saved remote loser as new local event uid={new_uid}; uploaded to {new_href}: new ETag={new_etag}"
+        ));
     } else {
+        log.emit(format_args!(
+            "  winner: remote; downloading it and preserving local version"
+        ));
         let mut winner = remote_item.event.clone();
         winner.uid = Some(local.uid.clone());
         if winner.is_all_day() {
@@ -268,6 +335,10 @@ fn resolve_conflict(
             &remote_item.hash,
         );
         report.downloaded += 1;
+        log.emit(format_args!(
+            "  updated local event {} from {} (ETag={})",
+            local.uid, remote_item.href, remote_item.etag
+        ));
 
         let new_uid = generate_uid(db, entries, &format!("{}:{}", local.uid, local.signature));
         let mut loser_event = local.event.clone();
@@ -290,6 +361,9 @@ fn resolve_conflict(
         let new_etag = remote.put(&new_href, &out, None)?;
         upsert_state(entries, &new_href, &new_etag, &new_uid, &local.hash);
         report.uploaded += 1;
+        log.emit(format_args!(
+            "  saved local loser as new event uid={new_uid}; uploaded to {new_href}: new ETag={new_etag}"
+        ));
     }
     Ok(())
 }
@@ -299,8 +373,26 @@ pub fn sync_with_remote(
     remote: &mut dyn Remote,
     state_file: &Path,
 ) -> Result<SyncReport> {
+    sync_with_remote_logged(db, remote, state_file, &SyncLog::silent())
+}
+
+pub fn sync_with_remote_logged(
+    db: &mut Db,
+    remote: &mut dyn Remote,
+    state_file: &Path,
+    log: &SyncLog,
+) -> Result<SyncReport> {
+    log.emit(format_args!(
+        "start: local events={}, state file={}",
+        db.events().len(),
+        state_file.display()
+    ));
     let all_indices: Vec<usize> = (0..db.events().len()).collect();
     db.ensure_uids(&all_indices)?;
+    log.emit(format_args!(
+        "ensured UIDs for {} local event(s)",
+        all_indices.len()
+    ));
 
     let locals: Vec<LocalInfo> = db
         .events()
@@ -323,7 +415,19 @@ pub fn sync_with_remote(
         .collect();
 
     let mut entries = load_state(state_file)?;
+    log.emit(format_args!("loaded sync state: {} entries", entries.len()));
+    log.emit(format_args!("listing remote calendar"));
     let metas = remote.list()?;
+    log.emit(format_args!(
+        "remote list returned {} calendar object(s)",
+        metas.len()
+    ));
+    for meta in &metas {
+        log.emit(format_args!(
+            "  remote object: {} (ETag={})",
+            meta.href, meta.etag
+        ));
+    }
     let meta_etags: HashMap<String, String> = metas
         .iter()
         .map(|m| (m.href.clone(), m.etag.clone()))
@@ -340,10 +444,30 @@ pub fn sync_with_remote(
             Some(st) => {
                 let local_exists = local_uids.contains(&st.uid);
                 if meta.etag != st.etag || !local_exists {
+                    let reason = if meta.etag != st.etag {
+                        "remote ETag changed"
+                    } else {
+                        "local UID no longer exists"
+                    };
+                    log.emit(format_args!(
+                        "fetch {}: {reason} (state ETag={}, remote ETag={})",
+                        meta.href, st.etag, meta.etag
+                    ));
                     fetch_hrefs.push(meta.href.clone());
+                } else {
+                    log.emit(format_args!(
+                        "skip fetch {}: ETag unchanged and local UID exists",
+                        meta.href
+                    ));
                 }
             }
-            None => fetch_hrefs.push(meta.href.clone()),
+            None => {
+                log.emit(format_args!(
+                    "fetch {}: not present in sync state",
+                    meta.href
+                ));
+                fetch_hrefs.push(meta.href.clone());
+            }
         }
     }
     let mut seen_fetch = HashSet::new();
@@ -351,9 +475,27 @@ pub fn sync_with_remote(
 
     let mut fetched: HashMap<String, RemoteParsed> = HashMap::new();
     for href in fetch_hrefs {
+        log.emit(format_args!("GET {}", href));
         let obj = remote.get(&href)?;
+        log.emit(format_args!(
+            "GET {} succeeded: {} byte(s), ETag={}",
+            href,
+            obj.ics.len(),
+            obj.etag
+        ));
         if let Some(parsed) = parse_remote(obj)? {
+            log.emit(format_args!(
+                "parsed remote event {} at {} (hash={})",
+                event_label(&parsed.event),
+                href,
+                parsed.hash
+            ));
             fetched.insert(href, parsed);
+        } else {
+            log.emit(format_args!(
+                "skip remote object {}: it contains no VEVENT",
+                href
+            ));
         }
     }
 
@@ -361,6 +503,11 @@ pub fn sync_with_remote(
     let mut handled_remote: HashSet<String> = HashSet::new();
 
     for local in &locals {
+        log.emit(format_args!(
+            "process local event: {} (hash={})",
+            event_label(&local.event),
+            local.hash
+        ));
         let state_for_uid = entries.iter().find(|e| e.uid == local.uid).cloned();
 
         // Remote unchanged since the last sync: either no-op or push a
@@ -372,12 +519,21 @@ pub fn sync_with_remote(
         {
             handled_remote.insert(st.href.clone());
             if st.content_hash == local.hash {
+                log.emit(format_args!(
+                    "  unchanged: remote {} and local content match",
+                    st.href
+                ));
                 report.unchanged += 1;
             } else {
+                log.emit(format_args!(
+                    "  local change detected: uploading to {} with If-Match ETag={etag}",
+                    st.href
+                ));
                 let out = ics::export_single(&local.event, local.note.as_deref())?;
                 let new_etag = remote.put(&st.href, &out, Some(etag.as_str()))?;
                 upsert_state(&mut entries, &st.href, &new_etag, &local.uid, &local.hash);
                 report.uploaded += 1;
+                log.emit(format_args!("  uploaded {}: new ETag={new_etag}", st.href));
             }
             continue;
         }
@@ -390,6 +546,7 @@ pub fn sync_with_remote(
                 !handled_remote.contains(*href) && r.uid.as_deref() == Some(local.uid.as_str())
             })
             .map(|(href, _)| href.clone());
+        let mut matched_by = "UID";
         if matched_href.is_none() {
             let local_key = fallback_key(&local.event);
             matched_href = fetched
@@ -400,9 +557,13 @@ pub fn sync_with_remote(
                         && fallback_key(&r.event) == local_key
                 })
                 .map(|(href, _)| href.clone());
+            matched_by = "fallback content";
         }
 
         if let Some(href) = matched_href {
+            log.emit(format_args!(
+                "  matched remote object {href} by {matched_by}"
+            ));
             let remote_item = fetched.get(&href).expect("matched href exists").clone();
             handled_remote.insert(href.clone());
             if remote_item.signature == local.signature {
@@ -410,9 +571,15 @@ pub fn sync_with_remote(
                 if state_for_uid.as_ref().is_some_and(|st| {
                     st.href == href && st.content_hash == local.hash && st.etag == remote_item.etag
                 }) {
+                    log.emit(format_args!(
+                        "  unchanged: remote and local signatures match"
+                    ));
                     report.unchanged += 1;
                     continue;
                 }
+                log.emit(format_args!(
+                    "  signatures match: recording remote ETag in sync state"
+                ));
                 upsert_state(
                     &mut entries,
                     &href,
@@ -428,11 +595,26 @@ pub fn sync_with_remote(
                 let remote_changed = state_for_uid
                     .as_ref()
                     .is_none_or(|st| st.href != href || st.etag != remote_item.etag);
+                log.emit(format_args!(
+                    "  content differs: local_changed={local_changed}, remote_changed={remote_changed}"
+                ));
                 if local_changed && remote_changed {
-                    resolve_conflict(db, remote, &mut entries, local, &remote_item, &mut report)?;
+                    resolve_conflict(
+                        db,
+                        remote,
+                        &mut entries,
+                        local,
+                        &remote_item,
+                        &mut report,
+                        log,
+                    )?;
                 } else if remote_changed {
                     // Only the remote side changed since the last sync: accept
                     // it locally without treating it as a conflict.
+                    log.emit(format_args!(
+                        "  remote change only: downloading {} (ETag={})",
+                        href, remote_item.etag
+                    ));
                     let mut winner = remote_item.event.clone();
                     winner.uid = Some(local.uid.clone());
                     if local.event.is_all_day() {
@@ -457,13 +639,19 @@ pub fn sync_with_remote(
                         &remote_item.hash,
                     );
                     report.downloaded += 1;
+                    log.emit(format_args!("  downloaded remote change into local event"));
                 } else {
                     // Only the local side changed: push it to the matched
                     // remote object, guarded by its current ETag.
+                    log.emit(format_args!(
+                        "  local change only: uploading to {} with If-Match ETag={}",
+                        href, remote_item.etag
+                    ));
                     let out = ics::export_single(&local.event, local.note.as_deref())?;
                     let new_etag = remote.put(&href, &out, Some(&remote_item.etag))?;
                     upsert_state(&mut entries, &href, &new_etag, &local.uid, &local.hash);
                     report.uploaded += 1;
+                    log.emit(format_args!("  uploaded {href}: new ETag={new_etag}"));
                 }
             }
             continue;
@@ -471,17 +659,39 @@ pub fn sync_with_remote(
 
         // Only local: upload. Reuse the previous href when the server still
         // has it, otherwise allocate a new one.
+        log.emit(format_args!(
+            "  no matching remote object: uploading as a new local-only event"
+        ));
         let (href, if_match) = match &state_for_uid {
             Some(st) if meta_etags.contains_key(&st.href) => {
-                (st.href.clone(), meta_etags.get(&st.href).cloned())
+                let etag = meta_etags.get(&st.href).cloned();
+                log.emit(format_args!(
+                    "  reusing previous remote href {} with If-Match ETag={}",
+                    st.href,
+                    etag.as_deref().unwrap_or("-")
+                ));
+                (st.href.clone(), etag)
             }
-            _ => (remote.href_for_new(&local.uid), None),
+            Some(st) => {
+                log.emit(format_args!(
+                    "  previous href {} is gone from remote; allocating a new href",
+                    st.href
+                ));
+                (remote.href_for_new(&local.uid), None)
+            }
+            None => {
+                log.emit(format_args!("  no previous href; allocating a new href"));
+                (remote.href_for_new(&local.uid), None)
+            }
         };
         let out = ics::export_single(&local.event, local.note.as_deref())?;
         let new_etag = remote.put(&href, &out, if_match.as_deref())?;
         upsert_state(&mut entries, &href, &new_etag, &local.uid, &local.hash);
-        handled_remote.insert(href);
+        handled_remote.insert(href.clone());
         report.uploaded += 1;
+        log.emit(format_args!(
+            "  uploaded new object {href}: new ETag={new_etag}"
+        ));
     }
 
     // Any fetched remote object not matched by UID or identical signature is
@@ -493,6 +703,12 @@ pub fn sync_with_remote(
         .collect();
     leftovers.sort_by(|a, b| a.href.cmp(&b.href));
     for remote_item in leftovers {
+        log.emit(format_args!(
+            "download new remote event {} at {} (ETag={})",
+            event_label(&remote_item.event),
+            remote_item.href,
+            remote_item.etag
+        ));
         let uid = match remote_item.uid.clone() {
             Some(uid) if !uid.is_empty() => uid,
             _ => generate_uid(
@@ -518,9 +734,12 @@ pub fn sync_with_remote(
             &remote_item.hash,
         );
         report.downloaded += 1;
+        log.emit(format_args!("  saved remote event locally with uid={uid}"));
     }
 
     save_state(state_file, &entries)?;
+    log.emit(format_args!("saved sync state: {} entries", entries.len()));
+    log.emit(format_args!("completed: {}", report.line()));
     Ok(report)
 }
 
@@ -531,17 +750,32 @@ fn state_entries(path: &Path) -> Result<Vec<StateEntry>> {
 }
 
 pub fn sync_default(db: &mut Db) -> Result<SyncReport> {
+    sync_default_logged(db, SyncLog::silent())
+}
+
+pub fn sync_default_logged(db: &mut Db, log: SyncLog) -> Result<SyncReport> {
+    log.emit(format_args!("loading configuration"));
     let cfg = crate::config::load_default()?;
     let caldav = cfg.caldav.context("config file has no [caldav] section")?;
+    log.emit(format_args!("CalDAV URL: {}", caldav.url));
     let password = caldav.password()?;
-    let mut remote = HttpRemote::new(&caldav, &password)?;
+    log.emit(format_args!(
+        "credentials resolved for username={:?}",
+        caldav.username
+    ));
+    let mut remote = HttpRemote::new(&caldav, &password)?.with_log(log.clone());
     let state_file = state_path(db);
-    sync_with_remote(db, &mut remote, &state_file)
+    log.emit(format_args!("sync state file: {}", state_file.display()));
+    let report = sync_with_remote_logged(db, &mut remote, &state_file, &log)?;
+    log.emit(format_args!("sync finished: {}", report.line()));
+    Ok(report)
 }
 
 pub fn run_cli_sync() -> Result<()> {
+    let log = SyncLog::stderr();
     let mut db = Db::open_default()?;
-    let report = sync_default(&mut db)?;
+    log.emit(format_args!("database opened: {}", db.path().display()));
+    let report = sync_default_logged(&mut db, log)?;
     println!("sync completed: {}", report.line());
     Ok(())
 }
@@ -555,6 +789,7 @@ pub struct HttpRemote {
     collection_path: String,
     agent: ureq::Agent,
     auth: Option<String>,
+    log: SyncLog,
 }
 
 fn split_url(url: &str) -> Result<(String, String)> {
@@ -627,6 +862,20 @@ fn normalize_href(href: &str) -> String {
         trimmed.to_string()
     } else {
         format!("/{trimmed}")
+    }
+}
+
+fn normalize_list_href(href: &str, collection_path: &str) -> String {
+    let trimmed = href.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with('/')
+    {
+        normalize_href(trimmed)
+    } else {
+        format!(
+            "{}{}",
+            collection_path,
+            trimmed.strip_prefix("./").unwrap_or(trimmed)
+        )
     }
 }
 
@@ -733,7 +982,13 @@ impl HttpRemote {
             collection_path,
             agent,
             auth,
+            log: SyncLog::silent(),
         })
+    }
+
+    pub fn with_log(mut self, log: SyncLog) -> Self {
+        self.log = log;
+        self
     }
 
     fn resolve(&self, href: &str) -> String {
@@ -754,6 +1009,20 @@ impl HttpRemote {
         body: Option<&str>,
     ) -> Result<ureq::Response> {
         let url = self.resolve(href);
+        let header_summary = headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match body {
+            Some(body) => self.log.emit(format_args!(
+                "HTTP request: {method} {url} ({} byte(s); headers: [{header_summary}])",
+                body.len()
+            )),
+            None => self.log.emit(format_args!(
+                "HTTP request: {method} {url} (headers: [{header_summary}])"
+            )),
+        }
         let mut req = self
             .agent
             .request(method, &url)
@@ -769,13 +1038,39 @@ impl HttpRemote {
             None => req.call(),
         };
         match result {
-            Ok(resp) => Ok(resp),
+            Ok(resp) => {
+                let status = resp.status();
+                let status_text = resp.status_text().to_string();
+                let mut details = Vec::new();
+                if let Some(etag) = resp.header("etag") {
+                    details.push(format!("ETag={etag}"));
+                }
+                if let Some(content_type) = resp.header("content-type") {
+                    details.push(format!("Content-Type={content_type}"));
+                }
+                if let Some(len) = resp.header("content-length") {
+                    details.push(format!("Content-Length={len}"));
+                }
+                let suffix = if details.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", details.join(", "))
+                };
+                self.log.emit(format_args!(
+                    "HTTP response: {method} {url} -> {status} {status_text}{suffix}"
+                ));
+                Ok(resp)
+            }
             Err(ureq::Error::Status(code, resp)) => {
                 let status_text = resp.status_text().to_string();
+                self.log.emit(format_args!(
+                    "HTTP response: {method} {url} -> {code} {status_text}"
+                ));
                 let body = resp.into_string().unwrap_or_default();
                 let first = body.lines().next().unwrap_or("");
                 let hint = match code {
                     401 | 403 => " (authentication/authorization failed)",
+                    405 => " (method not allowed for this resource)",
                     412 => " (ETag precondition failed; remote object changed)",
                     _ => "",
                 };
@@ -784,6 +1079,9 @@ impl HttpRemote {
                 )
             }
             Err(ureq::Error::Transport(transport)) => {
+                self.log.emit(format_args!(
+                    "HTTP transport error: {method} {url}: {transport}"
+                ));
                 bail!("CalDAV connection error for {method} {url}: {transport}")
             }
         }
@@ -793,7 +1091,7 @@ impl HttpRemote {
 impl Remote for HttpRemote {
     fn list(&mut self) -> Result<Vec<RemoteMeta>> {
         let body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-<d:propfind xmlns:d=\"DAV:\"><d:prop><d:getetag/></d:prop></d:propfind>";
+<d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getetag/><d:getcontenttype/></d:prop></d:propfind>";
         let resp = self.send(
             "PROPFIND",
             &self.collection_path,
@@ -806,17 +1104,66 @@ impl Remote for HttpRemote {
         let text = resp
             .into_string()
             .context("could not read PROPFIND response")?;
+        let blocks = xml_elements(&text, "response");
+        self.log.emit(format_args!(
+            "PROPFIND response parsed: {} byte(s), {} response block(s)",
+            text.len(),
+            blocks.len()
+        ));
+        let collection_key = self.collection_path.trim_end_matches('/');
         let mut out = Vec::new();
-        for block in xml_elements(&text, "response") {
-            let href = xml_elements(&block, "href").into_iter().next();
-            let etag = xml_elements(&block, "getetag").into_iter().next();
-            if let (Some(href), Some(etag)) = (href, etag) {
-                let href = normalize_href(&href);
-                let etag = etag.trim().trim_matches('"').to_string();
-                if !etag.is_empty() {
-                    out.push(RemoteMeta { href, etag });
-                }
+        for block in blocks {
+            let raw_href = xml_elements(&block, "href").into_iter().next();
+            let raw_etag = xml_elements(&block, "getetag").into_iter().next();
+            let resourcetype = xml_elements(&block, "resourcetype")
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let contenttype = xml_elements(&block, "getcontenttype")
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let Some(raw_href) = raw_href else {
+                self.log
+                    .emit(format_args!("skip PROPFIND response: missing href"));
+                continue;
+            };
+            let href = normalize_list_href(&raw_href, &self.collection_path);
+            let etag = raw_etag
+                .unwrap_or_default()
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            let resourcetype_lower = resourcetype.to_ascii_lowercase();
+            let contenttype_lower = contenttype.trim().to_ascii_lowercase();
+            let is_collection = href.trim_end_matches('/') == collection_key
+                || href.ends_with('/')
+                || resourcetype_lower.contains("collection");
+            if is_collection {
+                self.log.emit(format_args!(
+                    "skip PROPFIND resource {href}: collection (resourcetype={resourcetype:?})"
+                ));
+                continue;
             }
+            if !contenttype_lower.is_empty()
+                && !contenttype_lower.starts_with("text/calendar")
+                && !href.to_ascii_lowercase().ends_with(".ics")
+            {
+                self.log.emit(format_args!(
+                    "skip PROPFIND resource {href}: non-calendar Content-Type {contenttype:?}"
+                ));
+                continue;
+            }
+            if etag.is_empty() {
+                self.log.emit(format_args!(
+                    "skip PROPFIND resource {href}: missing getetag"
+                ));
+                continue;
+            }
+            self.log.emit(format_args!(
+                "keep PROPFIND resource {href}: ETag={etag}, Content-Type={contenttype:?}"
+            ));
+            out.push(RemoteMeta { href, etag });
         }
         Ok(out)
     }
@@ -853,6 +1200,9 @@ impl Remote for HttpRemote {
         {
             return Ok(etag);
         }
+        self.log.emit(format_args!(
+            "PUT {href} returned no ETag; refreshing collection listing"
+        ));
         let metas = self.list()?;
         let target = normalize_href(href);
         metas
@@ -1343,6 +1693,7 @@ mod tests {
         assert_eq!(xml_elements(&blocks[0], "getetag"), vec!["\"abc\""]);
         assert_eq!(xml_elements(&blocks[1], "href"), vec!["/cal/b&c.ics"]);
         assert_eq!(normalize_href("http://host:8080/cal/x.ics"), "/cal/x.ics");
+        assert_eq!(normalize_list_href("event.ics", "/cal/"), "/cal/event.ics");
     }
 
     struct MockServer {
@@ -1542,5 +1893,128 @@ mod tests {
         assert!(requests[2].contains("BEGIN:VCALENDAR"));
         drop(requests);
         server.join.unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn propfind_skips_collection_resources_and_http_sync_gets_only_events_with_logs() {
+        let mut remote_event = timed("Remote over HTTP");
+        remote_event.uid = Some("http-remote-uid".into());
+        let ics_body = ics_for(&remote_event, None);
+        let propfind_body = concat!(
+            "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">",
+            "<D:response><D:href>/cal/</D:href><D:propstat><D:prop>",
+            "<D:resourcetype><D:collection/></D:resourcetype>",
+            "<D:getetag>\"collection-etag\"</D:getetag>",
+            "</D:prop></D:propstat></D:response>",
+            "<D:response><D:href>/cal/legacy/</D:href><D:propstat><D:prop>",
+            "<D:getetag>\"nested-etag\"</D:getetag>",
+            "</D:prop></D:propstat></D:response>",
+            "<D:response><D:href>/cal/readme.txt</D:href><D:propstat><D:prop>",
+            "<D:resourcetype/><D:getcontenttype>text/plain</D:getcontenttype>",
+            "<D:getetag>\"txt-etag\"</D:getetag>",
+            "</D:prop></D:propstat></D:response>",
+            "<D:response><D:href>/cal/event.ics</D:href><D:propstat><D:prop>",
+            "<D:resourcetype/><D:getcontenttype>text/calendar; charset=utf-8</D:getcontenttype>",
+            "<D:getetag>\"event-etag\"</D:getetag>",
+            "</D:prop></D:propstat></D:response>",
+            "</D:multistatus>"
+        );
+        let server = spawn_mock(vec![
+            (207, "Multi-Status", propfind_body.to_string()),
+            (200, "OK", ics_body.clone()),
+        ]);
+        let cfg = CaldavConfig {
+            url: format!("http://{}/cal/", server.addr),
+            username: "user".into(),
+            password: Some("pass".into()),
+            password_cmd: None,
+            verify_tls: true,
+        };
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink_lines = lines.clone();
+        let log = SyncLog::custom(move |line| sink_lines.lock().unwrap().push(line.to_string()));
+        let (apts, state) = temp_dir("http-collection-filter");
+        let mut db = Db::open(&apts).unwrap();
+        let mut remote = HttpRemote::new(&cfg, "pass").unwrap().with_log(log.clone());
+        let report = sync_with_remote_logged(&mut db, &mut remote, &state, &log).unwrap();
+        assert_eq!(report.downloaded, 1);
+        assert_eq!(report.uploaded, 0);
+        assert_eq!(db.events().len(), 1);
+        assert_eq!(db.events()[0].uid.as_deref(), Some("http-remote-uid"));
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "collection must not be GET-ed");
+        assert!(requests[0].starts_with("PROPFIND /cal/ HTTP/1.1"));
+        assert!(
+            requests[0].contains("resourcetype")
+                && requests[0].contains("getetag")
+                && requests[0].contains("getcontenttype"),
+            "PROPFIND must ask for resource type, ETag and content type"
+        );
+        assert!(requests[1].starts_with("GET /cal/event.ics HTTP/1.1"));
+        drop(requests);
+        server.join.unwrap().join().unwrap();
+
+        let lines = lines.lock().unwrap();
+        assert!(lines.iter().any(|l| l.contains("start: local events=0")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("skip PROPFIND resource /cal/: collection"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("skip PROPFIND resource /cal/legacy/: collection"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("skip PROPFIND resource /cal/readme.txt"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("HTTP request: GET") && l.contains("/cal/event.ics"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("saved remote event locally with uid=http-remote-uid"))
+        );
+        assert!(lines.iter().any(|l| l.contains("completed: uploaded: 0")));
+    }
+
+    #[test]
+    fn tui_sync_key_defers_to_terminal_and_reports_result() {
+        use crate::app::App;
+        let (apts, _state) = temp_dir("tui-sync-key");
+        let db = Db::open(&apts).unwrap();
+        let mut app = App::new_on(db, day());
+        app.set_screen(80, 24);
+        let keystroke = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('s'),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        app.handle_key(keystroke);
+        assert!(app.take_sync_request());
+        assert!(!app.take_sync_request());
+        app.finish_sync(Ok(SyncReport {
+            uploaded: 1,
+            downloaded: 2,
+            conflicts: 3,
+            unchanged: 4,
+        }));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Синхронизация: uploaded: 1, downloaded: 2, conflicts: 3, unchanged: 4")
+        );
+        app.handle_key(keystroke);
+        assert!(app.take_sync_request());
+        app.finish_sync(Err("HTTP 405".into()));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Синхронизация не удалась: HTTP 405")
+        );
     }
 }

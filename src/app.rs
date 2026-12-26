@@ -132,6 +132,7 @@ pub struct App {
     pub marked: HashSet<OccKey>,
     pub quit: bool,
     pending_note: Option<PendingNote>,
+    sync_requested: bool,
 }
 
 impl App {
@@ -153,6 +154,7 @@ impl App {
             marked: HashSet::new(),
             quit: false,
             pending_note: None,
+            sync_requested: false,
         };
         app.sync_selection(false);
         app.ensure_visible();
@@ -328,7 +330,7 @@ impl App {
                 return;
             }
             KeyCode::Char('s') | KeyCode::Char('S') if !ctrl => {
-                self.sync_now();
+                self.sync_requested = true;
                 return;
             }
             _ => {}
@@ -452,8 +454,12 @@ impl App {
         });
     }
 
-    fn sync_now(&mut self) {
-        match crate::caldav::sync_default(&mut self.db) {
+    pub fn take_sync_request(&mut self) -> bool {
+        std::mem::take(&mut self.sync_requested)
+    }
+
+    pub fn finish_sync(&mut self, result: Result<crate::caldav::SyncReport, String>) {
+        match result {
             Ok(report) => {
                 self.refresh_after_mutation(None);
                 self.message = Some(format!("Синхронизация: {}", report.line()));

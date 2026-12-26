@@ -24,3 +24,5 @@
 - M5: sync logs detailed progress to stderr; the TUI suspends its screen during sync so logs are visible in the terminal (`rcal --sync` logs directly).
 - M6: `cargo fmt`, `cargo clippy -q` and `cargo build --release` are clean; README is 40 lines.
 - M6: acceptance checked: all 12 calcurse `ical-*.ical` fixtures import/export/import/export identically, `rcal -n` matches `/usr/bin/calcurse -n`, and fake + mock-TCP syncs show zero work on a consecutive no-change pass.
+- M7 security: note temp files use `create_new`+`0600`; CalDAV URLs/hrefs restricted to configured http(s) origin and query/userinfo redacted in logs; terminal output from remote/import is sanitized; config Debug redacts secrets; `verify_tls=false` logs a warning; data files are written `0600`; ICS/input parser unicode/overflow panics fixed.
+- M7 perf: `ensure_uids` uses a UID `HashSet` (no O(n²) rescans); `meta::load` indexes fingerprints by `HashMap`; sync state uses indexed `StateStore` for O(1) upsert/lookup; no-op `ensure_uids` avoids cloning. UI `build_rows`/`commit` remain the main residual costs at 10k events (see `PROFILING.md`).

@@ -63,6 +63,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64fa3c856b712db6612c019f14756e64e4bcea13337a6b33b696333a9eaa2d06"
 
 [[package]]
+name = "carcurse-ng"
+version = "0.1.7"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "crossterm",
+ "dirs",
+ "ratatui",
+ "rustls",
+ "serde",
+ "toml",
+ "unicode-segmentation",
+ "unicode-width",
+ "ureq",
+]
+
+[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -847,23 +864,6 @@ dependencies = [
  "time",
  "unicode-segmentation",
  "unicode-width",
-]
-
-[[package]]
-name = "rcal"
-version = "0.1.7"
-dependencies = [
- "anyhow",
- "chrono",
- "crossterm",
- "dirs",
- "ratatui",
- "rustls",
- "serde",
- "toml",
- "unicode-segmentation",
- "unicode-width",
- "ureq",
 ]
 
 [[package]]

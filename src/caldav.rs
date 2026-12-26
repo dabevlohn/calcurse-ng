@@ -1712,10 +1712,10 @@ mod tests {
                 break;
             }
             buf.extend_from_slice(&tmp[..n]);
-            if header_end.is_none() {
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = Some(pos + 4);
-                }
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
             }
             if let Some(he) = header_end {
                 let headers = String::from_utf8_lossy(&buf[..he]).to_string();
@@ -1745,10 +1745,10 @@ mod tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let req = read_http_request(&mut stream);
                 req_clone.lock().unwrap().push(req);
+                let etag = format!("etag-{status}");
                 let resp = format!(
                     "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nETag: \"{etag}\"\r\nConnection: close\r\n\r\n{body}",
-                    body.len(),
-                    etag = format!("etag-{status}")
+                    body.len()
                 );
                 stream.write_all(resp.as_bytes()).unwrap();
                 stream.flush().unwrap();

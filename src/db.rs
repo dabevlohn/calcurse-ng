@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -135,29 +136,38 @@ impl Db {
 
     /// Ensure the selected events have stable UIDs and persist them.
     pub fn ensure_uids(&mut self, indices: &[usize]) -> Result<()> {
+        let missing: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&index| {
+                self.events
+                    .get(index)
+                    .is_some_and(|event| event.uid.is_none())
+            })
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
         let mut candidate = self.events.clone();
         let mut changed = false;
-        for &index in indices {
-            let (base, existing) = {
-                let Some(event) = candidate.get(index) else {
-                    continue;
-                };
-                if event.uid.is_some() {
-                    continue;
-                }
-                let base = crate::meta::fingerprint(event);
-                let existing: Vec<String> =
-                    candidate.iter().filter_map(|e| e.uid.clone()).collect();
-                (base, existing)
+        let mut used: HashSet<String> = candidate.iter().filter_map(|e| e.uid.clone()).collect();
+        for index in missing {
+            let Some(event) = candidate.get(index) else {
+                continue;
             };
+            if event.uid.is_some() {
+                continue;
+            }
+            let base = crate::meta::fingerprint(event);
             let mut n = 0u64;
             let uid = loop {
                 let uid = format!("rcal-{}-{}@rcal", crate::ics::stable_hash(&base), n);
-                if !existing.contains(&uid) {
+                if !used.contains(&uid) {
                     break uid;
                 }
                 n += 1;
             };
+            used.insert(uid.clone());
             if let Some(event) = candidate.get_mut(index) {
                 event.uid = Some(uid);
                 changed = true;

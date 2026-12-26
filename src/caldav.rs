@@ -52,6 +52,109 @@ struct StateEntry {
     last_synced: String,
 }
 
+/// In-memory view of the sync state with O(1) lookup and replacement by
+/// href/uid. Removed slots are tombstoned to keep surviving entries in their
+/// original order when the state file is written back.
+#[derive(Debug, Clone, Default)]
+struct StateStore {
+    slots: Vec<Option<StateEntry>>,
+    by_href: HashMap<String, usize>,
+    by_uid: HashMap<String, Vec<usize>>,
+    active: usize,
+}
+
+impl StateStore {
+    fn from_entries(entries: Vec<StateEntry>) -> Self {
+        let mut store = Self {
+            slots: Vec::with_capacity(entries.len()),
+            ..Self::default()
+        };
+        for entry in entries {
+            let index = store.slots.len();
+            store.by_href.entry(entry.href.clone()).or_insert(index);
+            store
+                .by_uid
+                .entry(entry.uid.clone())
+                .or_default()
+                .push(index);
+            store.slots.push(Some(entry));
+            store.active += 1;
+        }
+        store
+    }
+
+    fn len(&self) -> usize {
+        self.active
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &StateEntry> {
+        self.slots.iter().filter_map(|entry| entry.as_ref())
+    }
+
+    fn first_by_uid(&self, uid: &str) -> Option<&StateEntry> {
+        let indices = self.by_uid.get(uid)?;
+        indices
+            .iter()
+            .find_map(|&index| self.slots.get(index).and_then(|entry| entry.as_ref()))
+    }
+
+    fn take_slot(&mut self, index: usize) -> Option<StateEntry> {
+        let entry = self.slots.get_mut(index)?.take()?;
+        self.active -= 1;
+        if self.by_href.get(&entry.href) == Some(&index) {
+            self.by_href.remove(&entry.href);
+        }
+        let mut remove_uid = false;
+        if let Some(indices) = self.by_uid.get_mut(&entry.uid) {
+            indices.retain(|&i| i != index);
+            remove_uid = indices.is_empty();
+        }
+        if remove_uid {
+            self.by_uid.remove(&entry.uid);
+        }
+        Some(entry)
+    }
+
+    fn replace_at(&mut self, index: usize, entry: StateEntry) {
+        let Some(old) = self
+            .slots
+            .get_mut(index)
+            .and_then(|slot| slot.replace(entry.clone()))
+        else {
+            return;
+        };
+        if old.uid != entry.uid {
+            let mut remove_old_uid = false;
+            if let Some(indices) = self.by_uid.get_mut(&old.uid) {
+                indices.retain(|&i| i != index);
+                remove_old_uid = indices.is_empty();
+            }
+            if remove_old_uid {
+                self.by_uid.remove(&old.uid);
+            }
+        }
+        if old.href != entry.href && self.by_href.get(&old.href) == Some(&index) {
+            self.by_href.remove(&old.href);
+        }
+        self.by_href.insert(entry.href.clone(), index);
+        let indices = self.by_uid.entry(entry.uid.clone()).or_default();
+        if !indices.contains(&index) {
+            indices.push(index);
+        }
+    }
+
+    fn push(&mut self, entry: StateEntry) {
+        let index = self.slots.len();
+        self.by_href.insert(entry.href.clone(), index);
+        self.by_uid
+            .entry(entry.uid.clone())
+            .or_default()
+            .push(index);
+        self.slots.push(Some(entry));
+        self.active += 1;
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
     pub uploaded: usize,
@@ -122,11 +225,10 @@ fn load_state(path: &Path) -> Result<Vec<StateEntry>> {
     Ok(file.entries)
 }
 
-fn save_state(path: &Path, entries: &[StateEntry]) -> Result<()> {
-    let text = toml::to_string_pretty(&StateFile {
-        entries: entries.to_vec(),
-    })
-    .context("could not encode sync state")?;
+fn save_state(path: &Path, state: &StateStore) -> Result<()> {
+    let entries: Vec<StateEntry> = state.iter().cloned().collect();
+    let text =
+        toml::to_string_pretty(&StateFile { entries }).context("could not encode sync state")?;
     crate::db::write_atomic(path, &text)
 }
 
@@ -134,8 +236,27 @@ fn now_string() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-fn upsert_state(entries: &mut Vec<StateEntry>, href: &str, etag: &str, uid: &str, hash: &str) {
-    entries.retain(|e| !(e.uid == uid && e.href != href));
+fn upsert_state(state: &mut StateStore, href: &str, etag: &str, uid: &str, hash: &str) {
+    let stale: Vec<usize> = state
+        .by_uid
+        .get(uid)
+        .map(|indices| {
+            indices
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    state
+                        .slots
+                        .get(index)
+                        .and_then(|slot| slot.as_ref())
+                        .is_some_and(|entry| entry.href != href)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for index in stale {
+        state.take_slot(index);
+    }
     let entry = StateEntry {
         href: href.to_string(),
         etag: etag.to_string(),
@@ -143,10 +264,10 @@ fn upsert_state(entries: &mut Vec<StateEntry>, href: &str, etag: &str, uid: &str
         content_hash: hash.to_string(),
         last_synced: now_string(),
     };
-    if let Some(existing) = entries.iter_mut().find(|e| e.href == href) {
-        *existing = entry;
+    if let Some(&index) = state.by_href.get(href) {
+        state.replace_at(index, entry);
     } else {
-        entries.push(entry);
+        state.push(entry);
     }
 }
 
@@ -219,12 +340,12 @@ fn parse_remote(obj: RemoteObject) -> Result<Option<RemoteParsed>> {
     }))
 }
 
-fn generate_uid(db: &Db, entries: &[StateEntry], seed: &str) -> String {
+fn generate_uid(db: &Db, state: &StateStore, seed: &str) -> String {
     let mut used: HashSet<String> = db
         .events()
         .iter()
         .filter_map(|e| e.uid.clone())
-        .chain(entries.iter().map(|e| e.uid.clone()))
+        .chain(state.iter().map(|e| e.uid.clone()))
         .collect();
     let base = stable_hash(seed);
     let mut n = 0u64;
@@ -256,7 +377,7 @@ fn modified_label(event: &Event) -> String {
 fn resolve_conflict(
     db: &mut Db,
     remote: &mut dyn Remote,
-    entries: &mut Vec<StateEntry>,
+    state: &mut StateStore,
     local: &LocalInfo,
     remote_item: &RemoteParsed,
     report: &mut SyncReport,
@@ -280,7 +401,7 @@ fn resolve_conflict(
         log.emit(format_args!("  winner: local; pushing it to remote"));
         let win_ics = ics::export_single(&local.event, local.note.as_deref())?;
         let etag = remote.put(&remote_item.href, &win_ics, Some(&remote_item.etag))?;
-        upsert_state(entries, &remote_item.href, &etag, &local.uid, &local.hash);
+        upsert_state(state, &remote_item.href, &etag, &local.uid, &local.hash);
         report.uploaded += 1;
         log.emit(format_args!(
             "  uploaded winner to {}: new ETag={etag}",
@@ -289,7 +410,7 @@ fn resolve_conflict(
 
         let new_uid = generate_uid(
             db,
-            entries,
+            state,
             &format!("{}:{}", remote_item.href, remote_item.signature),
         );
         let mut loser_event = remote_item.event.clone();
@@ -307,7 +428,7 @@ fn resolve_conflict(
         let new_href = remote.href_for_new(&new_uid);
         let out = ics::export_single(&added, note.as_deref().map(str::as_bytes))?;
         let new_etag = remote.put(&new_href, &out, None)?;
-        upsert_state(entries, &new_href, &new_etag, &new_uid, &remote_item.hash);
+        upsert_state(state, &new_href, &new_etag, &new_uid, &remote_item.hash);
         report.uploaded += 1;
         log.emit(format_args!(
             "  saved remote loser as new local event uid={new_uid}; uploaded to {new_href}: new ETag={new_etag}"
@@ -328,7 +449,7 @@ fn resolve_conflict(
         ics::attach_note_for_index(db, local.index, &mut winner, remote_item.note.as_deref())?;
         db.replace_with_metadata(local.index, winner)?;
         upsert_state(
-            entries,
+            state,
             &remote_item.href,
             &remote_item.etag,
             &local.uid,
@@ -340,7 +461,7 @@ fn resolve_conflict(
             local.uid, remote_item.href, remote_item.etag
         ));
 
-        let new_uid = generate_uid(db, entries, &format!("{}:{}", local.uid, local.signature));
+        let new_uid = generate_uid(db, state, &format!("{}:{}", local.uid, local.signature));
         let mut loser_event = local.event.clone();
         loser_event.uid = Some(new_uid.clone());
         let note = local
@@ -359,7 +480,7 @@ fn resolve_conflict(
         let new_href = remote.href_for_new(&new_uid);
         let out = ics::export_single(&added, local.note.as_deref())?;
         let new_etag = remote.put(&new_href, &out, None)?;
-        upsert_state(entries, &new_href, &new_etag, &new_uid, &local.hash);
+        upsert_state(state, &new_href, &new_etag, &new_uid, &local.hash);
         report.uploaded += 1;
         log.emit(format_args!(
             "  saved local loser as new event uid={new_uid}; uploaded to {new_href}: new ETag={new_etag}"
@@ -414,8 +535,8 @@ pub fn sync_with_remote_logged(
         })
         .collect();
 
-    let mut entries = load_state(state_file)?;
-    log.emit(format_args!("loaded sync state: {} entries", entries.len()));
+    let mut state = StateStore::from_entries(load_state(state_file)?);
+    log.emit(format_args!("loaded sync state: {} entries", state.len()));
     log.emit(format_args!("listing remote calendar"));
     let metas = remote.list()?;
     log.emit(format_args!(
@@ -432,10 +553,8 @@ pub fn sync_with_remote_logged(
         .iter()
         .map(|m| (m.href.clone(), m.etag.clone()))
         .collect();
-    let state_by_href: HashMap<String, StateEntry> = entries
-        .iter()
-        .map(|e| (e.href.clone(), e.clone()))
-        .collect();
+    let state_by_href: HashMap<String, StateEntry> =
+        state.iter().map(|e| (e.href.clone(), e.clone())).collect();
     let local_uids: HashSet<String> = locals.iter().map(|l| l.uid.clone()).collect();
 
     let mut fetch_hrefs: Vec<String> = Vec::new();
@@ -508,7 +627,7 @@ pub fn sync_with_remote_logged(
             event_label(&local.event),
             local.hash
         ));
-        let state_for_uid = entries.iter().find(|e| e.uid == local.uid).cloned();
+        let state_for_uid = state.first_by_uid(&local.uid).cloned();
 
         // Remote unchanged since the last sync: either no-op or push a
         // local-only edit using the known ETag.
@@ -531,7 +650,7 @@ pub fn sync_with_remote_logged(
                 ));
                 let out = ics::export_single(&local.event, local.note.as_deref())?;
                 let new_etag = remote.put(&st.href, &out, Some(etag.as_str()))?;
-                upsert_state(&mut entries, &st.href, &new_etag, &local.uid, &local.hash);
+                upsert_state(&mut state, &st.href, &new_etag, &local.uid, &local.hash);
                 report.uploaded += 1;
                 log.emit(format_args!("  uploaded {}: new ETag={new_etag}", st.href));
             }
@@ -581,7 +700,7 @@ pub fn sync_with_remote_logged(
                     "  signatures match: recording remote ETag in sync state"
                 ));
                 upsert_state(
-                    &mut entries,
+                    &mut state,
                     &href,
                     &remote_item.etag,
                     &local.uid,
@@ -602,7 +721,7 @@ pub fn sync_with_remote_logged(
                     resolve_conflict(
                         db,
                         remote,
-                        &mut entries,
+                        &mut state,
                         local,
                         &remote_item,
                         &mut report,
@@ -632,7 +751,7 @@ pub fn sync_with_remote_logged(
                     )?;
                     db.replace_with_metadata(local.index, winner)?;
                     upsert_state(
-                        &mut entries,
+                        &mut state,
                         &href,
                         &remote_item.etag,
                         &local.uid,
@@ -649,7 +768,7 @@ pub fn sync_with_remote_logged(
                     ));
                     let out = ics::export_single(&local.event, local.note.as_deref())?;
                     let new_etag = remote.put(&href, &out, Some(&remote_item.etag))?;
-                    upsert_state(&mut entries, &href, &new_etag, &local.uid, &local.hash);
+                    upsert_state(&mut state, &href, &new_etag, &local.uid, &local.hash);
                     report.uploaded += 1;
                     log.emit(format_args!("  uploaded {href}: new ETag={new_etag}"));
                 }
@@ -686,7 +805,7 @@ pub fn sync_with_remote_logged(
         };
         let out = ics::export_single(&local.event, local.note.as_deref())?;
         let new_etag = remote.put(&href, &out, if_match.as_deref())?;
-        upsert_state(&mut entries, &href, &new_etag, &local.uid, &local.hash);
+        upsert_state(&mut state, &href, &new_etag, &local.uid, &local.hash);
         handled_remote.insert(href.clone());
         report.uploaded += 1;
         log.emit(format_args!(
@@ -713,7 +832,7 @@ pub fn sync_with_remote_logged(
             Some(uid) if !uid.is_empty() => uid,
             _ => generate_uid(
                 db,
-                &entries,
+                &state,
                 &format!("{}:{}", remote_item.href, remote_item.signature),
             ),
         };
@@ -727,7 +846,7 @@ pub fn sync_with_remote_logged(
             },
         )?;
         upsert_state(
-            &mut entries,
+            &mut state,
             &remote_item.href,
             &remote_item.etag,
             &uid,
@@ -737,8 +856,8 @@ pub fn sync_with_remote_logged(
         log.emit(format_args!("  saved remote event locally with uid={uid}"));
     }
 
-    save_state(state_file, &entries)?;
-    log.emit(format_args!("saved sync state: {} entries", entries.len()));
+    save_state(state_file, &state)?;
+    log.emit(format_args!("saved sync state: {} entries", state.len()));
     log.emit(format_args!("completed: {}", report.line()));
     Ok(report)
 }
@@ -1983,6 +2102,29 @@ mod tests {
                 .any(|l| l.contains("saved remote event locally with uid=http-remote-uid"))
         );
         assert!(lines.iter().any(|l| l.contains("completed: uploaded: 0")));
+    }
+
+    #[test]
+    fn state_store_upsert_preserves_order_and_removes_stale_uid() {
+        let entry = |href: &str, etag: &str, uid: &str| StateEntry {
+            href: href.into(),
+            etag: etag.into(),
+            uid: uid.into(),
+            content_hash: "h".into(),
+            last_synced: String::new(),
+        };
+        let mut store = StateStore::from_entries(vec![
+            entry("/a.ics", "e1", "uid-a"),
+            entry("/b.ics", "e2", "uid-b"),
+        ]);
+        upsert_state(&mut store, "/a.ics", "e1-new", "uid-a", "h");
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.first_by_uid("uid-a").unwrap().etag, "e1-new");
+        upsert_state(&mut store, "/moved.ics", "e3", "uid-a", "h");
+        assert_eq!(store.len(), 2);
+        let hrefs: Vec<&str> = store.iter().map(|e| e.href.as_str()).collect();
+        assert_eq!(hrefs, vec!["/b.ics", "/moved.ics"]);
+        assert_eq!(store.first_by_uid("uid-a").unwrap().href, "/moved.ics");
     }
 
     #[test]

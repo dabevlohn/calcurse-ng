@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -63,19 +64,24 @@ pub fn load(apts_path: &Path, events: &mut [Event]) -> Result<()> {
     };
     let parsed: MetaFile =
         toml::from_str(&text).with_context(|| format!("could not parse {}", path.display()))?;
-    let mut used = vec![false; parsed.entries.len()];
+    let mut by_fingerprint: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, entry) in parsed.entries.iter().enumerate() {
+        by_fingerprint
+            .entry(entry.fingerprint.as_str())
+            .or_default()
+            .push(index);
+    }
+    for indices in by_fingerprint.values_mut() {
+        indices.reverse();
+    }
     for event in events.iter_mut() {
         event.uid = None;
         event.last_modified = None;
         let fp = fingerprint(event);
-        if let Some(pos) = parsed
-            .entries
-            .iter()
-            .enumerate()
-            .find(|(i, entry)| !used[*i] && entry.fingerprint == fp)
-            .map(|(i, _)| i)
+        if let Some(pos) = by_fingerprint
+            .get_mut(fp.as_str())
+            .and_then(|indices| indices.pop())
         {
-            used[pos] = true;
             let entry = &parsed.entries[pos];
             event.uid = entry.uid.clone();
             event.last_modified = entry

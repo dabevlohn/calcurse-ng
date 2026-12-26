@@ -32,6 +32,10 @@ const MONTHS: [&str; 12] = [
     "Декабрь",
 ];
 
+const WEEK_NUMBER_COLOR: Color = Color::Rgb(96, 96, 96);
+const PALE_GREEN: Color = Color::Rgb(160, 210, 160);
+const PALE_YELLOW: Color = Color::Rgb(235, 225, 165);
+
 pub fn base_style() -> Style {
     Style::default().fg(Color::Gray)
 }
@@ -474,6 +478,31 @@ pub fn build_rows_marked(
     rows
 }
 
+fn calendar_event_dates(db: &Db, first: NaiveDate, last: NaiveDate) -> HashSet<NaiveDate> {
+    let mut dates = HashSet::new();
+    for occurrence in db.occurrences_between(first, last) {
+        let event = &db.events()[occurrence.event_index];
+        let start = occurrence.start.date();
+        if event.is_all_day() || occurrence.end <= occurrence.start {
+            if (first..=last).contains(&start) {
+                dates.insert(start);
+            }
+            continue;
+        }
+        let last_day = (occurrence.end - Duration::nanoseconds(1)).date();
+        let mut day = start.max(first);
+        let end = last_day.min(last);
+        while day <= end {
+            dates.insert(day);
+            let Some(next) = day.succ_opt() else {
+                break;
+            };
+            day = next;
+        }
+    }
+    dates
+}
+
 fn render_calendar(frame: &mut Frame, app: &App, layout: UiLayout) {
     let area = layout.calendar;
     if area.width == 0 || area.height == 0 {
@@ -481,6 +510,12 @@ fn render_calendar(frame: &mut Frame, app: &App, layout: UiLayout) {
     }
     let geom = calendar_geometry(area, app.selected_day);
     let base = base_style();
+    let first = app
+        .selected_day
+        .with_day(1)
+        .expect("first day of month is valid");
+    let last = first + Duration::days(days_in_month(first) as i64 - 1);
+    let event_dates = calendar_event_dates(&app.db, first, last);
 
     let title = format!(
         "{} {}",
@@ -518,6 +553,9 @@ fn render_calendar(frame: &mut Frame, app: &App, layout: UiLayout) {
             }
             if date.month() == app.selected_day.month() && date.year() == app.selected_day.year() {
                 let mut style = base;
+                if event_dates.contains(&date) {
+                    style = style.fg(PALE_YELLOW);
+                }
                 if date == app.selected_day {
                     style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
                 }
@@ -553,10 +591,11 @@ fn render_calendar(frame: &mut Frame, app: &App, layout: UiLayout) {
 
     let week_y = area.y + 9;
     if week_y < area.y + area.height {
-        let mut spans = vec![Span::styled("   ", base)];
+        let week_style = base.fg(WEEK_NUMBER_COLOR);
+        let mut spans = vec![Span::styled("   ", week_style)];
         for week_start in &geom.weeks {
             let number = week_number(*week_start);
-            spans.push(Span::styled(format!("{:>3}", number), base));
+            spans.push(Span::styled(format!("{:>3}", number), week_style));
         }
         frame.render_widget(
             Paragraph::new(Line::from(spans)),
@@ -688,7 +727,7 @@ fn render_view(frame: &mut Frame, view: &crate::app::ViewState, area: Rect) {
     let title = fit_left(&view.title, popup.width.saturating_sub(4) as usize);
     let block = Block::bordered()
         .border_type(BorderType::Plain)
-        .border_style(base)
+        .border_style(base.fg(PALE_GREEN))
         .style(base)
         .title(Span::styled(title, base.add_modifier(Modifier::BOLD)));
     frame.render_widget(
@@ -864,31 +903,49 @@ mod tests {
     }
 
     #[test]
-    fn uses_only_gray_foreground_and_no_background_colors() {
+    fn calendar_uses_pale_yellow_for_days_with_events_and_dimmer_week_numbers() {
         let (mut app, path) = test_app("colors");
         app.db.add_all_day(date(2026, 12, 24), "Событие").unwrap();
         app.set_selected_day(date(2026, 12, 24));
         let buffer = render_to_buffer(&app, 80, 24);
-        let mut gray = 0;
+        let lay = layout(Rect::new(0, 0, 80, 24));
         for cell in &buffer.content {
             assert_eq!(
                 cell.bg,
                 Color::Reset,
                 "background must stay terminal default"
             );
-            if cell.symbol() != " " {
-                assert!(
-                    matches!(cell.fg, Color::Gray | Color::Reset),
-                    "unexpected foreground {:?} for {:?}",
-                    cell.fg,
-                    cell.symbol()
-                );
-                if cell.fg == Color::Gray {
-                    gray += 1;
-                }
-            }
         }
-        assert!(gray > 20);
+        let geom = calendar_geometry(lay.calendar, app.selected_day);
+        let event_cell = geom
+            .cells
+            .iter()
+            .find(|(_, d)| *d == date(2026, 12, 24))
+            .map(|(r, _)| *r)
+            .unwrap();
+        assert_eq!(buffer[(event_cell.x, event_cell.y)].fg, PALE_YELLOW);
+        let plain_cell = geom
+            .cells
+            .iter()
+            .find(|(_, d)| *d == date(2026, 12, 25))
+            .map(|(r, _)| *r)
+            .unwrap();
+        assert_eq!(buffer[(plain_cell.x, plain_cell.y)].fg, Color::Gray);
+
+        let week_y = lay.calendar.y + 9;
+        let week_cells: Vec<_> = (0..80)
+            .filter_map(|x| {
+                let cell = &buffer[(x, week_y)];
+                (cell.symbol() != " ").then_some(cell)
+            })
+            .collect();
+        assert!(!week_cells.is_empty());
+        assert!(week_cells.iter().all(|cell| cell.fg == WEEK_NUMBER_COLOR));
+        assert_ne!(
+            buffer[(0, lay.calendar.y + 1)].fg,
+            WEEK_NUMBER_COLOR,
+            "weekday labels must stay brighter than week numbers"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -923,7 +980,8 @@ mod tests {
             crossterm::event::KeyCode::Enter,
             crossterm::event::KeyModifiers::NONE,
         ));
-        let text = buffer_text(&render_to_buffer(&app, 80, 24));
+        let buffer = render_to_buffer(&app, 80, 24);
+        let text = buffer_text(&buffer);
         assert!(text.contains('┌'), "{text}");
         assert!(text.contains('┐'), "{text}");
         assert!(text.contains('└'), "{text}");
@@ -931,6 +989,18 @@ mod tests {
         assert!(text.contains("Заголовок"), "{text}");
         assert!(text.contains("Текст заметки"), "{text}");
         assert!(text.contains("Вторая строка"), "{text}");
+        let corner = buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "┌")
+            .expect("popup corner");
+        assert_eq!(corner.fg, PALE_GREEN);
+        let body = buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "Т")
+            .expect("popup text");
+        assert_ne!(body.fg, PALE_GREEN, "only the popup frame should be green");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

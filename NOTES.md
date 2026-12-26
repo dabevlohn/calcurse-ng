@@ -1,7 +1,7 @@
 # rcal notes
 
 - M0/M2: the crate lives in `rcal/`; the reference checkouts stay outside this repository.
-- M2: fixed monochrome theme (gray foreground, terminal default background), no config.
+- M2: fixed theme (gray foreground, terminal default background), no config; week numbers dim gray, event days pale yellow, note popup frame pale green.
 - M2: calendar week numbers match `ncal -w` (`%U` of the Sunday ending each Monday-start week).
 - M2: successful mutations are saved immediately; the calcurse explicit-save step is omitted.
 - M2: edit/delete/view act only in the events panel, add works in both, matching calcurse; the
